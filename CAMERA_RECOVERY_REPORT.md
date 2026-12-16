@@ -1,4 +1,4 @@
-# Camera controls recovery report
+﻿# Camera controls recovery report
 
 Branch: feat/camera-controls (Civis-camera, desk-win)
 Scope: clients/bevy-ref/src/camera.rs, clients/bevy-ref/src/controls_help.rs

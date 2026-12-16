@@ -14,7 +14,10 @@ pub struct DayNightCycle {
 
 impl Default for DayNightCycle {
     fn default() -> Self {
-        Self { time_of_day: 0.0 }
+        // Start at solar noon (0.75). Phase 0.0 maps the sun below the horizon
+        // in `update_lighting`, so a startup before the first live snapshot
+        // rendered as night with a dim sun.
+        Self { time_of_day: 0.75 }
     }
 }
 
@@ -254,4 +257,15 @@ fn star_angles(seed: u32) -> (f32, f32) {
     let theta = u * TAU;
     let phi = (v * 2.0 - 1.0).acos();
     (theta, phi)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_cycle_starts_at_daytime() {
+        let cycle = DayNightCycle::default();
+        assert!((cycle.time_of_day - 0.75).abs() < f32::EPSILON);
+    }
 }

@@ -40,12 +40,15 @@ time budget; the lighting fix is the priority).
 
 ## Caveats
 
-- Schedule race (not changed here): in `bin/bevy_window.rs`, `update_presentation_lighting` and
-  `update_lighting` are in the same unordered `Update` tuple. Both write sun `DirectionalLight.illuminance`
-  each frame, and both write `ClearColor`. Which value wins each frame is undefined. Choosing one
-  owner (or ordering with `.before`/`.after`) changes live lighting behaviour, so it needs a product decision.
+- Schedule race, now resolved in `bin/bevy_window.rs`: `update_presentation_lighting` ran unordered
+  against `update_lighting`, and both write sun illuminance and `ClearColor`. The presentation path
+  owns these per `lib.rs` (FR-CIV-BEVY-020: snapshot `is_day` drives directional light, ambient, and
+  clear colour), so it is now ordered `.after(update_lighting)` in both schedule blocks. Checked with
+  `cargo check --features bevy,egui,client-bins --bin civ-bevy-window`: PASS. Not behaviour-tested.
 - Both `update_lighting` (atmosphere, sun up to 15000 lux) and `update_presentation_lighting` write sun
   illuminance and ambient each frame in the `bevy_window` binary. Their ordering decides which one wins.
   I did not change that ordering. Verify visually in a sandbox, not on the main machine.
+- Visual check of daytime lighting: NOT performed. It needs a sandboxed GPU run; the no-screenshot rule
+  forbids checking the operator's screen.
 - Physical units: the ambient numbers are Bevy `GlobalAmbientLight` brightness values, not lux. I
   matched them to the engine default only.

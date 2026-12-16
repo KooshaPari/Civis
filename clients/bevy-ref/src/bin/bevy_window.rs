@@ -311,7 +311,7 @@ fn main() {
                 update_hud,
                 update_minimap,
                 sync_presentation_from_climate.after(apply_live_frames),
-                update_presentation_lighting,
+                update_presentation_lighting.after(update_lighting),
                 animate_water,
                 update_lighting,
             )
@@ -342,7 +342,7 @@ fn main() {
                 update_hud,
                 update_minimap,
                 sync_presentation_from_climate.after(apply_live_frames),
-                update_presentation_lighting,
+                update_presentation_lighting.after(update_lighting),
                 animate_water,
                 update_lighting,
             ),

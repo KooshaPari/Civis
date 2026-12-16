@@ -31,17 +31,19 @@ time budget; the lighting fix is the priority).
 ## Verification
 
 - `cargo check -p civ-bevy-ref --features bevy --lib`: **PASS** (exit 0; 13 pre-existing dead-code warnings).
-- `cargo test -p civ-bevy-ref --features bevy --lib -- presentation_ default_cycle`: **FAILED TO BUILD**.
-  Error is `src/ws_client.rs:1296` (`publish_state(&tx, ...)` mismatched `mpsc::Sender` vs
-  `crossbeam_channel::Sender`). That file is not in this diff and the error predates this change, so the
-  lib test binary cannot build on this branch as it stands.
-- Mirror harness (constants and helpers copied verbatim from `lib.rs`, compiled with rustc): **PASS**.
-  Night ambient 24.89, day 80.0, endpoint and clear-colour assertions hold.
+- `cargo test -p civ-bevy-ref --features bevy --lib -- presentation_ default_cycle`: **PASS, 6/6**
+  (`default_cycle_starts_at_daytime`, `presentation_ambient_is_on_bevy_ambient_scale`, and four existing
+  presentation tests).
+- Pre-existing break fixed: `src/ws_client.rs` test `fr_civ_bevy_018_hud_connection_state_roundtrips`
+  used `std::sync::mpsc::channel` where `publish_state` takes a `crossbeam_channel::Sender`. One-line
+  test fix (`crossbeam_channel::unbounded()`). This blocked the whole lib test binary.
 
 ## Caveats
 
-- The new unit tests have not run under cargo because of the pre-existing `ws_client.rs` break. Fixing
-  that is outside this lane; it needs an owner decision on the channel type.
+- Schedule race (not changed here): in `bin/bevy_window.rs`, `update_presentation_lighting` and
+  `update_lighting` are in the same unordered `Update` tuple. Both write sun `DirectionalLight.illuminance`
+  each frame, and both write `ClearColor`. Which value wins each frame is undefined. Choosing one
+  owner (or ordering with `.before`/`.after`) changes live lighting behaviour, so it needs a product decision.
 - Both `update_lighting` (atmosphere, sun up to 15000 lux) and `update_presentation_lighting` write sun
   illuminance and ambient each frame in the `bevy_window` binary. Their ordering decides which one wins.
   I did not change that ordering. Verify visually in a sandbox, not on the main machine.

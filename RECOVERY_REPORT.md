@@ -26,3 +26,13 @@ Missed or not verified:
 
 ## Follow-up needed
 - Fix `ws_client.rs:1296` (use the crossbeam Sender type in the test or a matching helper), then run `cargo test --lib --features egui camera`.
+
+## Update: camera tests run (same session)
+
+- Tests were run with a temporary, uncommitted shim in `ws_client.rs` (test channel switched to crossbeam so `publish_state` type-checks). The shim was reverted with `git restore`, so it is not in the commit.
+- First run: 8 passed, 2 failed. Both failures were test bugs, not camera bugs:
+  - `wasd_and_arrows_...`: the test helper used `ButtonInput::clear()`, which keeps held keys. Keys from earlier steps (W, ArrowUp) leaked into the S step. Changed to `reset_all()`.
+  - `keyboard_yaw_pitch_...`: PageUp expectation ignored the `MAX_PITCH` clamp. Expectation now clamps.
+- Added `zoom_clamps_to_orbit_limits` for min/max distance on keys and wheel.
+- Final: `cargo test --lib camera` = 11 passed, 0 failed. `cargo check --bin civ-standalone --features egui,client-bins` = Finished.
+- Still open: the `ws_client.rs:1296` test compile error at HEAD. It blocks `cargo test --lib` for the whole crate and needs a fix outside this lane.

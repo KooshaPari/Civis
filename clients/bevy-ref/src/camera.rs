@@ -364,7 +364,7 @@ mod tests {
             .advance_by(Duration::from_secs_f32(dt));
         {
             let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-            keys.clear();
+            keys.reset_all();
             for &key in pressed {
                 keys.press(key);
             }
@@ -627,7 +627,9 @@ mod tests {
         }
         app.update();
         assert!(
-            (app.world().resource::<CameraRig>().pitch - (base.pitch + PITCH_SPEED * dt)).abs()
+            (app.world().resource::<CameraRig>().pitch
+                - (base.pitch + PITCH_SPEED * dt).clamp(MIN_PITCH, MAX_PITCH))
+            .abs()
                 < 1e-4
         );
 
@@ -659,6 +661,33 @@ mod tests {
             (app.world().resource::<CameraRig>().target.y - (base.target.y + PAN_SPEED * dt)).abs()
                 < 1e-3
         );
+    }
+
+    /// Zoom keys and wheel clamp to the orbit distance limits.
+    #[test]
+    fn zoom_clamps_to_orbit_limits() {
+        let mut app = camera_input_app();
+        app.world_mut().resource_mut::<CameraRig>().distance = MIN_ORBIT_DISTANCE;
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            keys.press(KeyCode::Equal);
+        }
+        app.update();
+        assert_eq!(app.world().resource::<CameraRig>().distance, MIN_ORBIT_DISTANCE);
+
+        app.world_mut().resource_mut::<CameraRig>().distance = MAX_ORBIT_DISTANCE;
+        {
+            let mut wheel = app.world_mut().resource_mut::<Messages<MouseWheel>>();
+            wheel.write(MouseWheel {
+                unit: MouseScrollUnit::Line,
+                x: 0.0,
+                y: -50.0,
+                window: Entity::from_raw_u32(0).unwrap(),
+            });
+        }
+        app.update();
+        assert_eq!(app.world().resource::<CameraRig>().distance, MAX_ORBIT_DISTANCE);
     }
 
     /// Reset (Home key) restores the rig to CameraRig::default() in one shot.

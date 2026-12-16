@@ -25,7 +25,8 @@
 //! Tracked outside this module so the egui pass stays shippable on its own.
 
 use bevy::log::warn;
-use bevy_egui::egui;
+use bevy::prelude::SystemSet;
+use bevy_egui::{egui, EguiContexts};
 use egui::{FontData, FontFamily, FontId, TextStyle};
 
 /// Per-frame UI animation knob. Used by holocron motion to ease a value
@@ -424,7 +425,33 @@ fn try_load_font_files(fonts: &mut egui::FontDefinitions) -> bool {
 }
 
 fn font_assets_dir() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/fonts")
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
+    if manifest.is_dir() {
+        return manifest;
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for candidate in [
+            cwd.join("clients/bevy-ref/assets/fonts"),
+            cwd.join("assets/fonts"),
+        ] {
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for candidate in [
+                dir.join("assets/fonts"),
+                dir.join("clients/bevy-ref/assets/fonts"),
+            ] {
+                if candidate.is_dir() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    manifest
 }
 
 fn wire_font_families(fonts: &mut egui::FontDefinitions) -> bool {
@@ -471,6 +498,41 @@ fn wire_font_families(fonts: &mut egui::FontDefinitions) -> bool {
     bricolage_bound
 }
 
+/// Schedule set for the one-time global egui theme + font application.
+///
+/// All `EguiPrimaryContextPass` UI systems should order `.after(UiThemeSet)` so
+/// fonts, `Visuals`, and text styles are applied before any panel renders on
+/// frame 0 (preventing unstyled-frame flashes).
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UiThemeSet;
+
+fn theme_applied_id() -> egui::Id {
+    egui::Id::new("civis_global_theme_applied_v1")
+}
+
+/// Apply the global Civis theme + fonts once per `egui::Context`.
+///
+/// Re-applying `ctx.set_style` / `ctx.set_fonts` every frame causes visible
+/// text/texture flicker; gating on a context-local flag guarantees frame 0 is
+/// fully styled before any widget renders while subsequent frames are a cheap
+/// no-op.
+pub fn ensure_theme_applied(ctx: &egui::Context) {
+    let flag = theme_applied_id();
+    if ctx.data(|d| d.get_temp::<bool>(flag).unwrap_or(false)) {
+        return;
+    }
+    apply_theme(ctx);
+    ctx.data_mut(|d| d.insert_temp(flag, true));
+}
+
+/// Bevy `EguiPrimaryContextPass` system that applies the global Civis theme
+/// once before any panel draws.
+pub fn ensure_theme_system(mut contexts: EguiContexts) {
+    if let Ok(ctx) = contexts.ctx_mut() {
+        ensure_theme_applied(ctx);
+    }
+}
+
 /// Apply Keycap chrome theme + typography to the egui context.
 pub fn apply_theme(ctx: &egui::Context) {
     install_keycap_fonts(ctx);
@@ -489,6 +551,7 @@ pub fn apply_theme(ctx: &egui::Context) {
     v.popup_shadow = panel_shadow();
     style.visuals = v;
     apply_type_scale(&mut style);
+    style.animation_time = 0.14;
     ctx.set_style(style);
 }
 
@@ -1088,6 +1151,617 @@ pub fn paint_cluster_icon_label(
     );
 }
 
+
+// ===========================================================================
+// Reusable Liquid-Glass + Geist + Subtle-Skeuomorphism Widget Primitives
+// ===========================================================================
+
+/// Visual variant for [`pill_button`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PillVariant {
+    /// Highlighted primary action: `#7ebab5` 1px rim + subtle translucent teal tint.
+    Primary,
+    /// Neutral graphite blade with 2-tone bevel.
+    Secondary,
+    /// Destructive action (`DANGER` rim on hover/active).
+    Danger,
+    /// Minimal chrome ghost button (borderless until hovered).
+    Ghost,
+}
+
+/// Visual tone for [`badge`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadgeKind {
+    Neutral,
+    Accent,
+    Warning,
+    Danger,
+    Ok,
+}
+
+/// Top-40% subtle liquid-glass sheen (crisp top highlight fading to transparent).
+pub fn gloss_sheen_40(painter: &egui::Painter, rect: egui::Rect, radius: u8) {
+    let h = (rect.height() * 0.40).min(72.0);
+    if h < 2.0 || rect.width() < 2.0 {
+        return;
+    }
+    let _ = radius;
+    let gloss = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.top() + h));
+    let mut mesh = egui::Mesh::default();
+    let c_top = egui::Color32::from_white_alpha(24);
+    let c_bot = egui::Color32::TRANSPARENT;
+    let i = mesh.vertices.len() as u32;
+    mesh.colored_vertex(gloss.left_top(), c_top);
+    mesh.colored_vertex(gloss.right_top(), c_top);
+    mesh.colored_vertex(gloss.right_bottom(), c_bot);
+    mesh.colored_vertex(gloss.left_bottom(), c_bot);
+    mesh.add_triangle(i, i + 1, i + 2);
+    mesh.add_triangle(i, i + 2, i + 3);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Smooth ease-out hover/selection factor (`0.0..=1.0`) backed by [`UiAnimState`]
+/// in egui temp memory.
+pub fn smooth_hover_factor(ui: &egui::Ui, id: egui::Id, active: bool) -> f32 {
+    let dt = ui.input(|i| i.unstable_dt).clamp(0.0, 0.1);
+    let mut anim = ui.ctx().data(|d| {
+        d.get_temp::<UiAnimState>(id).unwrap_or(UiAnimState {
+            current: if active { 1.0 } else { 0.0 },
+            target: if active { 1.0 } else { 0.0 },
+            half_life_ms: 55.0,
+        })
+    });
+    anim.target = if active { 1.0 } else { 0.0 };
+    ease_towards(&mut anim, dt);
+    if !anim.is_settled() {
+        ui.ctx().request_repaint();
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(id, anim));
+    anim.current.clamp(0.0, 1.0)
+}
+
+/// Translucent obsidian glass container with 1px specular top-bevel highlight,
+/// subtle dark inner rim, top-40% liquid-glass sheen, and soft drop shadow.
+/// Neon `#7ebab5` border appears only when `focused` is true.
+pub fn glass_panel<R>(
+    ui: &mut egui::Ui,
+    margin: egui::Margin,
+    focused: bool,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let border_col = if focused {
+        NEON.gamma_multiply(0.75)
+    } else {
+        STEEL_300.gamma_multiply(0.85)
+    };
+    let frame = egui::Frame::NONE
+        .fill(egui::Color32::from_rgba_premultiplied(18, 21, 27, 232))
+        .inner_margin(margin)
+        .stroke(egui::Stroke::new(1.0, border_col))
+        .corner_radius(egui::CornerRadius::same(RADIUS_PANEL))
+        .shadow(floating_shadow());
+    let inner = frame.show(ui, add_contents);
+    let rect = inner.response.rect;
+    let p = ui.painter();
+    gloss_sheen_40(p, rect, RADIUS_PANEL);
+    // Crisp 1px top-bevel specular highlight + dark inner bottom/right rim.
+    let inset = rect.shrink(1.0);
+    if inset.width() > 6.0 && inset.height() > 6.0 {
+        p.hline(
+            (inset.left() + 6.0)..=(inset.right() - 6.0),
+            inset.top(),
+            egui::Stroke::new(1.0, egui::Color32::from_white_alpha(28)),
+        );
+        p.hline(
+            (inset.left() + 6.0)..=(inset.right() - 6.0),
+            inset.bottom(),
+            egui::Stroke::new(1.0, INK_0.gamma_multiply(0.85)),
+        );
+    }
+    if focused {
+        inner_glow(p, rect, NEON, RADIUS_PANEL);
+    }
+    inner
+}
+
+/// Uppercase section header with a 2px `#7ebab5` left tick, optional subtitle,
+/// and subtle hairline divider.
+pub fn section_header(ui: &mut egui::Ui, title: &str, subtitle: Option<&str>) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let (tick_rect, _) =
+            ui.allocate_exact_size(egui::vec2(3.0, 16.0), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(tick_rect, egui::CornerRadius::same(1), NEON);
+        ui.label(
+            egui::RichText::new(title.to_uppercase())
+                .size(12.5)
+                .color(TEXT_HI)
+                .strong(),
+        );
+        if let Some(sub) = subtitle {
+            ui.label(egui::RichText::new(sub).size(11.5).color(TEXT_MID));
+        }
+    });
+    ui.add_space(3.0);
+    hairline(ui);
+    ui.add_space(4.0);
+}
+
+/// Key/value readout row with right-aligned tabular monospace value.
+pub fn kv_row(ui: &mut egui::Ui, key: &str, value: &str, value_color: Option<egui::Color32>) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(key).size(12.5).color(TEXT_MID));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                egui::RichText::new(value)
+                    .font(egui::FontId::new(12.5, FontFamily::Monospace))
+                    .color(value_color.unwrap_or(TEXT_HI)),
+            );
+        });
+    });
+}
+
+/// Compact uppercase pill badge (e.g. `RESTART REQUIRED`, `CUSTOM`, `FORK`).
+pub fn badge(ui: &mut egui::Ui, text: &str, kind: BadgeKind) {
+    let (stroke_col, text_col, fill_col) = match kind {
+        BadgeKind::Neutral => (STEEL_300, TEXT_MID, GRAPHITE_800),
+        BadgeKind::Accent => (NEON, NEON_HI, egui::Color32::from_rgba_premultiplied(18, 34, 36, 220)),
+        BadgeKind::Warning => (AMBER, AMBER_HI, egui::Color32::from_rgba_premultiplied(40, 30, 14, 220)),
+        BadgeKind::Danger => (DANGER, DANGER, egui::Color32::from_rgba_premultiplied(44, 16, 22, 220)),
+        BadgeKind::Ok => (OK, OK, egui::Color32::from_rgba_premultiplied(16, 38, 26, 220)),
+    };
+    egui::Frame::NONE
+        .fill(fill_col)
+        .stroke(egui::Stroke::new(1.0, stroke_col.gamma_multiply(0.75)))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(text.to_uppercase())
+                    .font(egui::FontId::new(10.0, FontFamily::Monospace))
+                    .color(text_col)
+                    .strong(),
+            );
+        });
+}
+
+/// Beveled obsidian pill/blade button with ease-out hover response.
+pub fn pill_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    variant: PillVariant,
+    min_size: egui::Vec2,
+) -> egui::Response {
+    let desired = egui::vec2(
+        min_size.x.max(label.len() as f32 * 8.0 + 28.0),
+        min_size.y.max(32.0),
+    );
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    let enabled = ui.is_enabled();
+    let hovered = enabled && resp.hovered();
+    let pressed = enabled && resp.is_pointer_button_down_on();
+    let t = smooth_hover_factor(ui, resp.id.with("hover"), hovered);
+
+    let (base_fill, hover_fill, idle_stroke, hot_stroke, text_col) = match variant {
+        PillVariant::Primary => (
+            egui::Color32::from_rgba_premultiplied(24, 38, 40, 236),
+            egui::Color32::from_rgba_premultiplied(30, 50, 52, 244),
+            NEON.gamma_multiply(0.70),
+            NEON_HI,
+            TEXT_HI,
+        ),
+        PillVariant::Secondary => (
+            GRAPHITE_700,
+            GRAPHITE_600,
+            STEEL_300,
+            NEON.gamma_multiply(0.80),
+            TEXT_HI,
+        ),
+        PillVariant::Danger => (
+            egui::Color32::from_rgba_premultiplied(38, 20, 24, 235),
+            egui::Color32::from_rgba_premultiplied(54, 24, 30, 245),
+            DANGER.gamma_multiply(0.55),
+            DANGER,
+            if hovered { TEXT_HI } else { DANGER },
+        ),
+        PillVariant::Ghost => (
+            egui::Color32::TRANSPARENT,
+            GRAPHITE_800,
+            egui::Color32::TRANSPARENT,
+            STEEL_400,
+            if hovered { TEXT_HI } else { TEXT_MID },
+        ),
+    };
+
+    let fill = if !enabled {
+        GRAPHITE_800
+    } else if pressed {
+        GRAPHITE_500
+    } else {
+        lerp_color(base_fill, hover_fill, t)
+    };
+    let stroke = if !enabled {
+        STEEL_300.gamma_multiply(0.45)
+    } else {
+        lerp_color(idle_stroke, hot_stroke, t)
+    };
+    let fg = if enabled { text_col } else { TEXT_LOW };
+
+    let p = ui.painter();
+    p.rect_filled(rect, egui::CornerRadius::same(RADIUS_BTN), fill);
+    if variant != PillVariant::Ghost || hovered {
+        gloss_sheen_40(p, rect, RADIUS_BTN);
+        blade_frame(p, rect.shrink(0.5), pressed);
+    }
+    if stroke != egui::Color32::TRANSPARENT {
+        p.rect_stroke(
+            rect,
+            RADIUS_BTN as f32,
+            egui::Stroke::new(1.0, stroke),
+            egui::StrokeKind::Inside,
+        );
+    }
+    p.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::new(13.0, FontFamily::Proportional),
+        fg,
+    );
+    resp
+}
+
+/// Left navigation rail item with 2px `#7ebab5` active indicator bar and smooth
+/// ease-out hover highlight.
+pub fn tab_rail_item(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    icon: &str,
+    label: &str,
+    badge_text: Option<&str>,
+    selected: bool,
+) -> egui::Response {
+    let width = ui.available_width().max(150.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 36.0), egui::Sense::click());
+    let t = smooth_hover_factor(ui, ui.make_persistent_id(id).with("rail"), selected || resp.hovered());
+    let p = ui.painter();
+
+    let fill = if selected {
+        GRAPHITE_700
+    } else {
+        lerp_color(egui::Color32::TRANSPARENT, GRAPHITE_800, t)
+    };
+    p.rect_filled(rect, egui::CornerRadius::same(RADIUS_SM), fill);
+    if selected {
+        p.rect_stroke(
+            rect,
+            RADIUS_SM as f32,
+            egui::Stroke::new(1.0, NEON.gamma_multiply(0.65)),
+            egui::StrokeKind::Inside,
+        );
+        let bar = egui::Rect::from_min_size(
+            rect.left_top() + egui::vec2(2.0, 6.0),
+            egui::vec2(2.5, rect.height() - 12.0),
+        );
+        p.rect_filled(bar, egui::CornerRadius::same(1), NEON);
+    }
+
+    let text_col = if selected {
+        TEXT_HI
+    } else if resp.hovered() {
+        TEXT_HI
+    } else {
+        TEXT_MID
+    };
+    let icon_col = if selected { NEON } else { TEXT_MID };
+    let mut x = rect.left() + 12.0;
+    if !icon.is_empty() {
+        p.text(
+            egui::pos2(x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            icon,
+            egui::FontId::new(13.5, FontFamily::Proportional),
+            icon_col,
+        );
+        x += 20.0;
+    }
+    p.text(
+        egui::pos2(x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::new(13.5, FontFamily::Proportional),
+        text_col,
+    );
+    if let Some(b) = badge_text {
+        p.text(
+            egui::pos2(rect.right() - 10.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            b,
+            egui::FontId::new(10.5, FontFamily::Monospace),
+            if selected { NEON_HI } else { TEXT_LOW },
+        );
+    }
+    resp
+}
+
+/// Recessed multi-option segmented control (`Off | Low | Med | High | Ultra`).
+/// Active option gets raised bevel + 1px `#7ebab5` border; inactive segments stay
+/// calm neutral graphite. Returns `true` when `current` changed.
+pub fn segmented_control<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    current: &mut T,
+    options: &[(T, &str)],
+) -> bool {
+    let mut changed = false;
+    egui::Frame::NONE
+        .fill(INK_1)
+        .stroke(egui::Stroke::new(1.0, STEEL_300.gamma_multiply(0.7)))
+        .corner_radius(egui::CornerRadius::same(RADIUS_SM))
+        .inner_margin(egui::Margin::same(3))
+        .show(ui, |ui| {
+            ui.push_id(id, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    for (idx, (val, label)) in options.iter().enumerate() {
+                        let active = *current == *val;
+                        let w = (label.len() as f32 * 7.2 + 18.0).max(44.0);
+                        let (rect, resp) =
+                            ui.allocate_exact_size(egui::vec2(w, 24.0), egui::Sense::click());
+                        let p = ui.painter();
+                        let fill = if active {
+                            GRAPHITE_700
+                        } else if resp.hovered() {
+                            GRAPHITE_800
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        };
+                        p.rect_filled(rect, egui::CornerRadius::same(4), fill);
+                        if active {
+                            blade_frame(p, rect, false);
+                            p.rect_stroke(
+                                rect,
+                                4.0,
+                                egui::Stroke::new(1.0, NEON.gamma_multiply(0.85)),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        p.text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            *label,
+                            egui::FontId::new(11.5, FontFamily::Proportional),
+                            if active {
+                                TEXT_HI
+                            } else if resp.hovered() {
+                                TEXT_HI
+                            } else {
+                                TEXT_MID
+                            },
+                        );
+                        if resp.clicked() && !active {
+                            *current = *val;
+                            changed = true;
+                        }
+                        let _ = idx;
+                    }
+                });
+            });
+        });
+    changed
+}
+
+/// Standardized setting row with label, hover description, optional
+/// `Restart Required` badge, and a right-aligned [`segmented_control`].
+#[allow(clippy::too_many_arguments)]
+pub fn setting_row_segmented<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    label: &str,
+    desc: &str,
+    restart_required: bool,
+    current: &mut T,
+    options: &[(T, &str)],
+) -> bool {
+    let mut changed = false;
+    let row = egui::Frame::NONE
+        .fill(GRAPHITE_800.gamma_multiply(0.55))
+        .stroke(egui::Stroke::new(1.0, HAIRLINE))
+        .corner_radius(egui::CornerRadius::same(RADIUS_SM))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(label).size(13.0).color(TEXT_HI));
+                        if restart_required {
+                            badge(ui, "RESTART REQUIRED", BadgeKind::Warning);
+                        }
+                    });
+                    if !desc.is_empty() {
+                        ui.label(egui::RichText::new(desc).size(11.0).color(TEXT_LOW));
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    changed = segmented_control(ui, id, current, options);
+                });
+            });
+        });
+    if !desc.is_empty() {
+        row.response.on_hover_text(desc);
+    }
+    changed
+}
+
+/// Standardized boolean setting row rendered as an `Off | On` segmented control.
+pub fn setting_row_toggle(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    label: &str,
+    desc: &str,
+    restart_required: bool,
+    value: &mut bool,
+) -> bool {
+    setting_row_segmented(
+        ui,
+        id,
+        label,
+        desc,
+        restart_required,
+        value,
+        &[(false, "Off"), (true, "On")],
+    )
+}
+
+/// Standardized `f32` slider setting row with right-aligned `Monospace` numeric
+/// readout and hover description.
+#[allow(clippy::too_many_arguments)]
+pub fn setting_row_slider(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    label: &str,
+    desc: &str,
+    restart_required: bool,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    decimals: usize,
+    suffix: &str,
+) -> bool {
+    let mut changed = false;
+    let row = egui::Frame::NONE
+        .fill(GRAPHITE_800.gamma_multiply(0.55))
+        .stroke(egui::Stroke::new(1.0, HAIRLINE))
+        .corner_radius(egui::CornerRadius::same(RADIUS_SM))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.push_id(id, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(label).size(13.0).color(TEXT_HI));
+                            if restart_required {
+                                badge(ui, "RESTART REQUIRED", BadgeKind::Warning);
+                            }
+                        });
+                        if !desc.is_empty() {
+                            ui.label(egui::RichText::new(desc).size(11.0).color(TEXT_LOW));
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let formatted = format!("{:.*}", decimals, *value) + suffix;
+                        egui::Frame::NONE
+                            .fill(INK_1)
+                            .stroke(egui::Stroke::new(1.0, STEEL_300.gamma_multiply(0.6)))
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.set_min_width(64.0);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(formatted)
+                                                .font(egui::FontId::new(12.5, FontFamily::Monospace))
+                                                .color(NEON_HI),
+                                        );
+                                    },
+                                );
+                            });
+                        ui.spacing_mut().slider_width = 160.0;
+                        changed = ui
+                            .add(egui::Slider::new(value, range).show_value(false))
+                            .changed();
+                    });
+                });
+            });
+        });
+    if !desc.is_empty() {
+        row.response.on_hover_text(desc);
+    }
+    changed
+}
+
+/// Standardized `u32` slider setting row with right-aligned `Monospace` readout.
+#[allow(clippy::too_many_arguments)]
+pub fn setting_row_slider_u32(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    label: &str,
+    desc: &str,
+    restart_required: bool,
+    value: &mut u32,
+    range: std::ops::RangeInclusive<u32>,
+    suffix: &str,
+) -> bool {
+    let mut changed = false;
+    let row = egui::Frame::NONE
+        .fill(GRAPHITE_800.gamma_multiply(0.55))
+        .stroke(egui::Stroke::new(1.0, HAIRLINE))
+        .corner_radius(egui::CornerRadius::same(RADIUS_SM))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.push_id(id, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(label).size(13.0).color(TEXT_HI));
+                            if restart_required {
+                                badge(ui, "RESTART REQUIRED", BadgeKind::Warning);
+                            }
+                        });
+                        if !desc.is_empty() {
+                            ui.label(egui::RichText::new(desc).size(11.0).color(TEXT_LOW));
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let formatted = format!("{}{}", *value, suffix);
+                        egui::Frame::NONE
+                            .fill(INK_1)
+                            .stroke(egui::Stroke::new(1.0, STEEL_300.gamma_multiply(0.6)))
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.set_min_width(64.0);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(formatted)
+                                                .font(egui::FontId::new(12.5, FontFamily::Monospace))
+                                                .color(NEON_HI),
+                                        );
+                                    },
+                                );
+                            });
+                        ui.spacing_mut().slider_width = 160.0;
+                        changed = ui
+                            .add(egui::Slider::new(value, range).show_value(false))
+                            .changed();
+                    });
+                });
+            });
+        });
+    if !desc.is_empty() {
+        row.response.on_hover_text(desc);
+    }
+    changed
+}
+
+fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| -> u8 { ((x as f32) + (y as f32 - x as f32) * t).round() as u8 };
+    egui::Color32::from_rgba_premultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1310,4 +1984,29 @@ mod tests {
     // assertions on r/g/b require uniform-alpha input colors because of egui's
     // premultiplied internal representation, so dedicated tests are omitted
     // until a real caller exercises the helper.
+
+    #[test]
+    fn ensure_theme_applied_sets_flag_once_and_preserves_visuals() {
+        let ctx = egui::Context::default();
+        assert!(!ctx.data(|d| d.get_temp::<bool>(theme_applied_id()).unwrap_or(false)));
+        ensure_theme_applied(&ctx);
+        assert!(ctx.data(|d| d.get_temp::<bool>(theme_applied_id()).unwrap_or(false)));
+        assert_eq!(ctx.style().visuals.panel_fill, GRAPHITE_900);
+        assert_eq!(ctx.style().visuals.selection.stroke.color, NEON);
+        // Second call is a no-op and does not reset custom style tweaks if flag is set.
+        ensure_theme_applied(&ctx);
+        assert!(ctx.data(|d| d.get_temp::<bool>(theme_applied_id()).unwrap_or(false)));
+    }
+
+    #[test]
+    fn graphite_10_step_ramp_is_monotone_and_neon_is_signal_only() {
+        let lum = |c: egui::Color32| c.r() as u32 + c.g() as u32 + c.b() as u32;
+        assert!(lum(INK_0) < lum(INK_1));
+        assert!(lum(INK_1) < lum(GRAPHITE_800));
+        assert!(lum(GRAPHITE_800) < lum(GRAPHITE_900));
+        assert!(lum(GRAPHITE_900) < lum(GRAPHITE_500));
+        assert!(lum(GRAPHITE_500) < lum(GRAPHITE_600));
+        assert!(lum(GRAPHITE_600) < lum(GRAPHITE_700));
+        assert_eq!(NEON, egui::Color32::from_rgb(126, 186, 181));
+    }
 }

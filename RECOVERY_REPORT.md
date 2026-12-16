@@ -52,3 +52,10 @@ time budget; the lighting fix is the priority).
   forbids checking the operator's screen.
 - Physical units: the ambient numbers are Bevy `GlobalAmbientLight` brightness values, not lux. I
   matched them to the engine default only.
+
+## Runtime confirmation hook (added)
+
+- `atmosphere::log_startup_lighting` logs `ambient_brightness`, `sun_illuminance`, and `time_of_day` once at
+  Startup in `civ-bevy-window`. Expected daytime values after the fix: ambient_brightness=80 and time_of_day=0.75.
+  Sun illuminance is set later by the presentation path, so the startup value is the pre-update sun value.
+- Runtime run still NOT performed. Run it in a sandbox and read the `civis lighting startup:` line from the log.

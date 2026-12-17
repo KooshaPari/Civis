@@ -62,7 +62,7 @@ impl Plugin for ScenarioObjectiveHudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ObjectiveState>()
             .add_systems(Update, update_objective_state)
-            .add_systems(EguiPrimaryContextPass, draw_objective_hud);
+            .add_systems(EguiPrimaryContextPass, draw_objective_hud.run_if(in_state(crate::menus::AppState::Playing)));
     }
 }
 

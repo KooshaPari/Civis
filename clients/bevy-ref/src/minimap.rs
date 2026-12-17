@@ -12,6 +12,7 @@ use civ_engine::Building;
 
 use crate::camera::CameraRig;
 use crate::live_stream::ServerBridge;
+use crate::menus::AppState;
 use crate::sim_bridge::SimState;
 use crate::spawn_tools::{select_action_binding, GameSettings};
 use crate::terrain::WORLD_SIZE;
@@ -77,9 +78,13 @@ pub struct MinimapPlugin;
 
 impl Plugin for MinimapPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<MinimapSnapshotState>()
-            .add_systems(
-                Startup,
+        app.init_resource::<MinimapSnapshotState>();
+        if app.world().get_resource::<State<AppState>>().is_some() {
+            // Shell binaries own AppState. The minimap camera renders every
+            // frame behind the title art otherwise, pinning Main Menu to ~0.5
+            // FPS. Set it up on entry to Playing and gate all per-frame work.
+            app.add_systems(
+                OnEnter(AppState::Playing),
                 (setup_minimap_render_target, setup_minimap).chain(),
             )
             .add_systems(
@@ -89,15 +94,34 @@ impl Plugin for MinimapPlugin {
                     update_minimap_dot_fade,
                     update_minimap_viewport,
                     teleport_camera_from_minimap,
-                ),
-            )
-            // Server-mode: keep the minimap terrain in sync with the live server
-            // snapshot. The polling interval (5 s) is slower than the ws client's
-            // own `sim.snapshot` poll (2 s) so this just enforces a fresh fetch
-            // for the minimap texture; if the ws-client is disconnected the
-            // periodic call still tries to fire (fire-and-forget) so when the
-            // server comes back the minimap catches up immediately.
-            .add_systems(Update, request_minimap_snapshot);
+                    request_minimap_snapshot,
+                )
+                    .run_if(in_state(AppState::Playing)),
+            );
+            return;
+        }
+        // Headless/embedder apps that do not initialise AppState keep the
+        // original unconditional wiring (unit tests, library consumers).
+        app.add_systems(
+            Startup,
+            (setup_minimap_render_target, setup_minimap).chain(),
+        )
+        .add_systems(
+            Update,
+            (
+                sync_minimap_dots,
+                update_minimap_dot_fade,
+                update_minimap_viewport,
+                teleport_camera_from_minimap,
+            ),
+        )
+        // Server-mode: keep the minimap terrain in sync with the live server
+        // snapshot. The polling interval (5 s) is slower than the ws client's
+        // own `sim.snapshot` poll (2 s) so this just enforces a fresh fetch
+        // for the minimap texture; if the ws-client is disconnected the
+        // periodic call still tries to fire (fire-and-forget) so when the
+        // server comes back the minimap catches up immediately.
+        .add_systems(Update, request_minimap_snapshot);
     }
 }
 

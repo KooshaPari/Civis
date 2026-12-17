@@ -2,6 +2,10 @@
 
 //! Menus and overlay plugin for the Civis reference client (FR-CIV-BEVY-024 / item 49).
 //! Settings GPU readout: FR-CIV-BEVY-036 / item 61.
+//! Main-menu versions: `CHANGELOG.md` release tags (oldest tag → newest) with
+//! tag dates; the current build is labelled `v0.5` to match the title card.
+
+use bevy::asset::LoadState;
 
 use crate::event_feed::{EventFeed, EventKind};
 use crate::faction_hud::PlayerFactionId;
@@ -15,7 +19,10 @@ use crate::outcome_overlay::{
 };
 use crate::save_load_ui::SaveLoadPanel;
 use crate::settings_ui::{GameSettings, KeyBinding, ACTION_PAUSE_SIM};
-use crate::ui_theme::{CHIP_FILL, GLASS_FILL, KC_ACCENT};
+use crate::ui_theme::{
+    liquid_glass_frame, liquid_glass_finish, pill_button, section_header, CHIP_FILL, GLASS_FILL,
+    KC_ACCENT, PillVariant, RADIUS_BTN, RADIUS_PANEL,
+};
 use bevy::app::AppExit;
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts, EguiPrimaryContextPass};
@@ -34,8 +41,25 @@ const ACCENT: egui::Color32 = egui::Color32::from_rgb(80, 200, 240);
 /// Opaque enough to keep pause chrome readable over bright world / title art.
 const PANEL_FILL: egui::Color32 = egui::Color32::from_rgba_premultiplied(12, 14, 22, 248);
 const DIM: egui::Color32 = egui::Color32::from_rgb(150, 158, 178);
+/// `#7ebab5` edge-only rim for glass deck panels; never a large fill.
+const EDGE_RIM: egui::Color32 = KC_ACCENT;
 /// Stronger scrim so shipped backgrounds do not wash out the pause panel.
 const OVERLAY_DIM: egui::Color32 = egui::Color32::from_rgba_premultiplied(0, 0, 0, 210);
+
+/// Version card shown on the title screen. The full list is rendered by the
+/// docked Version History page when the player clicks "View All Versions".
+const VERSION_CARD: &str = "v0.5";
+
+/// Prior releases with date stamps, newest first. These mirror the tagged
+/// release dates in `CHANGELOG.md`; the in-progress build is `Unreleased`.
+const VERSION_HISTORY: [(&str, &str); 6] = [
+    ("v0.5.0", "2026-09-05"),
+    ("v0.4.0", "2026-08-29"),
+    ("v0.3.1", "2026-08-27"),
+    ("v0.3.0", "2026-08-27"),
+    ("v0.2.0", "2026-08-20"),
+    ("v0.1.0", "2026-02-24"),
+];
 
 /// Shell state used by the Bevy window client (main menu + gameplay + pause states).
 #[derive(States, Debug, Clone, PartialEq, Eq, Hash)]
@@ -305,6 +329,22 @@ pub struct MainMenuTitleAssets {
     pub wordmark: Option<Handle<Image>>,
 }
 
+/// egui `TextureId`s registered once after `AssetServer` reports `Loaded`.
+/// Calling `EguiContexts::add_image` on every frame re-uploads the texture and
+/// produced a white/black corner flash on the title screen.
+#[derive(Resource, Default)]
+pub struct MainMenuTitleTextures {
+    background: Option<egui::TextureId>,
+    title: Option<egui::TextureId>,
+    loading_background: Option<egui::TextureId>,
+    loading_spinner: Option<egui::TextureId>,
+    registered: bool,
+}
+
+/// State for the docked Version History page opened from the What's New card.
+#[derive(Resource, Default)]
+pub struct VersionHistoryOpen(pub bool);
+
 /// Bevy plugin: pause overlay, era banners, settings window.
 pub struct MenusPlugin;
 
@@ -323,10 +363,18 @@ impl Plugin for MenusPlugin {
             .init_resource::<OutcomeSessionGate>()
             .init_resource::<OutcomeOverlayState>()
             .init_resource::<MainMenuTitleAssets>()
+            .init_resource::<MainMenuTitleTextures>()
+            .init_resource::<VersionHistoryOpen>()
             .add_systems(Startup, load_main_menu_title_assets)
             .add_systems(
                 Update,
-                (toggle_pause, reconcile_live_speed_request, tick_era_banner).chain(),
+                (
+                    register_main_menu_textures,
+                    toggle_pause,
+                    reconcile_live_speed_request,
+                    tick_era_banner,
+                )
+                    .chain(),
             )
             .add_systems(
                 Update,
@@ -344,6 +392,7 @@ impl Plugin for MenusPlugin {
                     draw_world_setup,
                     draw_worldgen_overlay,
                     draw_pause_menu,
+                    draw_version_history,
                     draw_era_banner,
                 ),
             );
@@ -783,8 +832,8 @@ fn draw_main_menu(
     state: Option<Res<State<AppState>>>,
     mut command: ResMut<MenuCommand>,
     saves: Res<MainMenuSaves>,
-    titles: Res<MainMenuTitleAssets>,
-    images: Res<Assets<Image>>,
+    titles: Res<MainMenuTitleTextures>,
+    mut history_open: ResMut<VersionHistoryOpen>,
 ) {
     let Some(state) = state else {
         return;
@@ -793,28 +842,30 @@ fn draw_main_menu(
         return;
     }
 
-    let bg_tex = titles.background.as_ref().and_then(|handle| {
-        images
-            .get(handle)
-            .map(|_| contexts.add_image(bevy_egui::EguiTextureHandle::Strong(handle.clone())))
-    });
-    let title_tex = titles
-        .wordmark
-        .as_ref()
-        .or(titles.logo.as_ref())
-        .and_then(|handle| {
-            images
-                .get(handle)
-                .map(|_| contexts.add_image(bevy_egui::EguiTextureHandle::Strong(handle.clone())))
-        });
-    let title_is_wordmark = titles.wordmark.is_some();
+    let bg_tex = titles.background;
+    let title_tex = titles.title;
 
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
     };
 
+    // Obsidian gradient fallback: paint first so there is never a white or
+    // black corner while `title-bg.png` streams in. The gradient is drawn as
+    // a mesh (deep midnight at the bottom, slightly lifted at the top).
+    let screen = ctx.content_rect();
+    let mut gradient = egui::Mesh::default();
+    let top = egui::Color32::from_rgb(26, 30, 36);
+    let bottom = egui::Color32::from_rgb(9, 10, 12);
+    let i = gradient.vertices.len() as u32;
+    gradient.colored_vertex(screen.left_top(), top);
+    gradient.colored_vertex(screen.right_top(), top);
+    gradient.colored_vertex(screen.right_bottom(), bottom);
+    gradient.colored_vertex(screen.left_bottom(), bottom);
+    gradient.add_triangle(i, i + 1, i + 2);
+    gradient.add_triangle(i, i + 2, i + 3);
+    ctx.layer_painter(egui::LayerId::background()).add(egui::Shape::mesh(gradient));
+
     if let Some(id) = bg_tex {
-        let screen = ctx.content_rect();
         egui::Area::new(egui::Id::new("main_menu_bg"))
             .fixed_pos(screen.min)
             .order(egui::Order::Background)
@@ -827,135 +878,300 @@ fn draw_main_menu(
         .anchor(egui::Align2::LEFT_CENTER, egui::vec2(72.0, 0.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            egui::Frame::NONE
-                .fill(GLASS_FILL)
-                .inner_margin(egui::Margin::same(28))
-                .show(ui, |ui| {
-                    ui.set_min_width(420.0);
-                    ui.vertical_centered(|ui| {
-                        let mut drew_title = false;
-                        if let Some(id) = title_tex {
-                            let size = if title_is_wordmark {
-                                egui::vec2(360.0, 90.0)
-                            } else {
-                                egui::vec2(320.0, 120.0)
-                            };
-                            ui.image((id, size));
-                            drew_title = true;
-                        }
-                        if !drew_title {
-                            ui.label(
-                                egui::RichText::new("Civis")
-                                    .size(52.0)
-                                    .color(KC_ACCENT)
-                                    .strong(),
-                            );
-                        }
+            let frame = liquid_glass_frame(egui::Margin::same(28), RADIUS_PANEL);
+            let response = frame.show(ui, |ui| {
+                ui.set_min_width(420.0);
+                ui.vertical_centered(|ui| {
+                    section_header(ui, "Civis", Some("Main menu"));
+                    if let Some(id) = title_tex {
+                        let size = egui::vec2(360.0, 90.0);
+                        ui.image((id, size));
+                    } else {
                         ui.label(
-                            egui::RichText::new("Main menu")
-                                .size(16.0)
-                                .color(DIM)
-                                .italics(),
+                            egui::RichText::new("Civis")
+                                .size(52.0)
+                                .color(KC_ACCENT)
+                                .strong(),
                         );
-                        ui.add_space(16.0);
+                    }
+                    ui.add_space(16.0);
 
-                        if menu_button(ui, "\u{25b6}  New World").clicked() {
-                            command.action = MainMenuCommand::NewWorld;
-                        }
-                        ui.add_space(8.0);
+                    if pill_button(
+                        ui,
+                        "\u{25b6}  New World",
+                        PillVariant::Primary,
+                        egui::vec2(260.0, 46.0),
+                    )
+                    .clicked()
+                    {
+                        command.action = MainMenuCommand::NewWorld;
+                    }
+                    ui.add_space(8.0);
 
-                        let continue_label = if saves.can_continue {
-                            "\u{1f3c3}  Continue"
-                        } else {
-                            "\u{1f3c3}  Continue (no save)"
-                        };
-                        let continue_btn = ui.add_enabled(
-                            saves.can_continue,
-                            egui::Button::new(egui::RichText::new(continue_label).size(16.0))
-                                .fill(KC_ACCENT.gamma_multiply(0.15))
-                                .min_size(egui::vec2(220.0, 40.0))
-                                .corner_radius(egui::CornerRadius::same(8)),
-                        );
-                        if continue_btn.clicked() {
+                    let continue_label = if saves.can_continue {
+                        "\u{1f3c3}  Continue"
+                    } else {
+                        "\u{1f3c3}  Continue (no save)"
+                    };
+                    ui.add_enabled_ui(saves.can_continue, |ui| {
+                        if pill_button(
+                            ui,
+                            continue_label,
+                            PillVariant::Secondary,
+                            egui::vec2(260.0, 46.0),
+                        )
+                        .clicked()
+                        {
                             command.action = MainMenuCommand::Continue;
                         }
-                        ui.add_space(8.0);
-
-                        if menu_button(ui, "\u{1f4be}  Load Game").clicked() {
-                            command.action = MainMenuCommand::LoadGame;
-                        }
-                        ui.add_space(8.0);
-
-                        if menu_button(ui, "\u{2699}  Settings").clicked() {
-                            command.action = MainMenuCommand::OpenSettings;
-                        }
-                        ui.add_space(8.0);
-                        if menu_button(ui, "✕  Quit").clicked() {
-                            command.action = MainMenuCommand::Quit;
-                        }
                     });
+                    ui.add_space(8.0);
+
+                    if pill_button(
+                        ui,
+                        "\u{1f4be}  Load Game",
+                        PillVariant::Secondary,
+                        egui::vec2(260.0, 46.0),
+                    )
+                    .clicked()
+                    {
+                        command.action = MainMenuCommand::LoadGame;
+                    }
+                    ui.add_space(8.0);
+
+                    if pill_button(
+                        ui,
+                        "\u{2699}  Settings",
+                        PillVariant::Secondary,
+                        egui::vec2(260.0, 46.0),
+                    )
+                    .clicked()
+                    {
+                        command.action = MainMenuCommand::OpenSettings;
+                    }
+                    ui.add_space(8.0);
+                    if pill_button(
+                        ui,
+                        "✕  Quit",
+                        PillVariant::Ghost,
+                        egui::vec2(260.0, 46.0),
+                    )
+                    .clicked()
+                    {
+                        command.action = MainMenuCommand::Quit;
+                    }
                 });
+            });
+            liquid_glass_finish(ui.painter(), response.response.rect, RADIUS_PANEL);
         });
 
-    // Right-side enrichment panel (banners + stat tile)
+    // Right-side enrichment panel (banners + version card)
     egui::Area::new(egui::Id::new("main_menu_right"))
         .anchor(egui::Align2::RIGHT_CENTER, egui::vec2(-48.0, 0.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            egui::Frame::NONE
-                .fill(GLASS_FILL)
-                .inner_margin(egui::Margin::same(24))
-                .show(ui, |ui| {
-                    ui.set_min_width(300.0);
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new("WHATS NEW").size(13.0).color(DIM).strong(),
-                        );
-                        ui.add_space(8.0);
-                        banner_tile(
-                            ui,
-                            "Sandbox Reactions",
-                            "Fire burns wood, lava makes steam + stone — material physics are live.",
-                            KC_ACCENT,
-                        );
-                        ui.add_space(10.0);
-                        banner_tile(
-                            ui,
-                            "Emergent Civ",
-                            "30+ simulation phases run every tick. Watch civs form, trade, and grow.",
-                            CHIP_FILL,
-                        );
-                        ui.add_space(14.0);
-                        ui.separator();
-                        ui.add_space(10.0);
-                        egui::Frame::NONE
-                            .fill(CHIP_FILL)
-                            .corner_radius(egui::CornerRadius::same(10))
-                            .inner_margin(egui::Margin::same(16))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("VERSION").size(12.0).color(DIM).strong());
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        ui.label(egui::RichText::new("v0.5").size(15.0).color(KC_ACCENT).strong());
-                                    });
-                                });
+            let frame = liquid_glass_frame(egui::Margin::same(24), RADIUS_PANEL);
+            let response = frame.show(ui, |ui| {
+                ui.set_min_width(300.0);
+                ui.vertical(|ui| {
+                    section_header(ui, "What's New", Some("Civis"));
+                    ui.add_space(8.0);
+                    banner_tile(
+                        ui,
+                        "Sandbox Reactions",
+                        "Fire burns wood, lava makes steam + stone — material physics are live.",
+                        KC_ACCENT,
+                    );
+                    ui.add_space(10.0);
+                    banner_tile(
+                        ui,
+                        "Emergent Civ",
+                        "30+ simulation phases run every tick. Watch civs form, trade, and grow.",
+                        EDGE_RIM,
+                    );
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+                    let card = liquid_glass_frame(egui::Margin::same(16), RADIUS_BTN);
+                    let card_response = card.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("VERSION")
+                                    .size(12.0)
+                                    .color(DIM)
+                                    .strong(),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new(VERSION_CARD)
+                                        .size(15.0)
+                                        .color(KC_ACCENT)
+                                        .strong(),
+                                );
                             });
+                        });
+                        ui.add_space(8.0);
+                        if pill_button(
+                            ui,
+                            "View All Versions",
+                            PillVariant::Primary,
+                            egui::vec2(252.0, 34.0),
+                        )
+                        .clicked()
+                        {
+                            history_open.0 = true;
+                        }
                     });
+                    liquid_glass_finish(ui.painter(), card_response.response.rect, RADIUS_BTN);
                 });
+            });
+            let rect = response.response.rect;
+            liquid_glass_finish(ui.painter(), rect, RADIUS_PANEL);
+            // Edge-only `#7ebab5` rim: the glass panel itself stays dark.
+            ui.painter().rect_stroke(
+                rect,
+                RADIUS_PANEL as f32,
+                egui::Stroke::new(1.2, EDGE_RIM.gamma_multiply(0.7)),
+                egui::StrokeKind::Outside,
+            );
         });
 }
 
-fn banner_tile(ui: &mut egui::Ui, title: &str, body: &str, accent: egui::Color32) {
-    egui::Frame::NONE
-        .fill(CHIP_FILL)
-        .corner_radius(egui::CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(14))
-        .show(ui, |ui| {
-            ui.set_min_width(272.0);
-            ui.label(egui::RichText::new(title).size(16.0).color(accent).strong());
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new(body).size(13.0).color(DIM));
+/// Register the rasterised menu art once, only after `AssetServer` reports
+/// `LoadState::Loaded`. This removes the per-frame `add_image` re-upload that
+/// caused the logo/background corner flash.
+fn register_main_menu_textures(
+    mut contexts: EguiContexts,
+    titles: Res<MainMenuTitleAssets>,
+    asset_server: Res<AssetServer>,
+    mut textures: ResMut<MainMenuTitleTextures>,
+) {
+    if textures.registered {
+        return;
+    }
+    let loaded = |handle: &Option<Handle<Image>>| {
+        handle
+            .as_ref()
+            .is_some_and(|h| matches!(asset_server.load_state(h), LoadState::Loaded))
+    };
+    if !loaded(&titles.background) {
+        return;
+    }
+    // Wordmark is optional; fall back to the logo when only that one loaded.
+    let title_handle = titles.wordmark.as_ref().or(titles.logo.as_ref());
+    if title_handle.is_none_or(|h| !matches!(asset_server.load_state(h), LoadState::Loaded)) {
+        return;
+    }
+    if let Some(handle) = titles.background.as_ref() {
+        textures.background = Some(contexts.add_image(bevy_egui::EguiTextureHandle::Strong(
+            handle.clone(),
+        )));
+    }
+    if let Some(handle) = title_handle {
+        textures.title = Some(contexts.add_image(bevy_egui::EguiTextureHandle::Strong(
+            handle.clone(),
+        )));
+    }
+    if let Some(handle) = titles.loading_background.as_ref() {
+        if matches!(asset_server.load_state(handle), LoadState::Loaded) {
+            textures.loading_background = Some(contexts.add_image(
+                bevy_egui::EguiTextureHandle::Strong(handle.clone()),
+            ));
+        }
+    }
+    if let Some(handle) = titles.loading_spinner.as_ref() {
+        if matches!(asset_server.load_state(handle), LoadState::Loaded) {
+            textures.loading_spinner = Some(contexts.add_image(bevy_egui::EguiTextureHandle::Strong(
+                handle.clone(),
+            )));
+        }
+    }
+    textures.registered = true;
+}
+
+/// Docked Liquid-Glass Version History page. Lists every prior version with
+/// its date stamp from `CHANGELOG.md`; opened by the What's New card button.
+fn draw_version_history(
+    mut contexts: EguiContexts,
+    state: Option<Res<State<AppState>>>,
+    mut open: ResMut<VersionHistoryOpen>,
+) {
+    let Some(state) = state else {
+        return;
+    };
+    if *state.get() != AppState::MainMenu || !open.0 {
+        return;
+    }
+    let Ok(ctx) = contexts.ctx_mut() else {
+        return;
+    };
+    let mut is_open = true;
+    egui::SidePanel::right("version_history_page")
+        .resizable(false)
+        .min_width(360.0)
+        .default_width(400.0)
+        .frame(liquid_glass_frame(egui::Margin::same(20), RADIUS_PANEL))
+        .show_animated(ctx, true, |ui| {
+            let response = ui.min_rect();
+            section_header(ui, "Version History", Some(VERSION_CARD));
+            ui.add_space(10.0);
+            for (version, date) in VERSION_HISTORY {
+                let card = liquid_glass_frame(egui::Margin::symmetric(12, 8), RADIUS_BTN);
+                let card_resp = card.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(version)
+                                .size(14.0)
+                                .color(KC_ACCENT)
+                                .strong(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(date)
+                                    .size(11.5)
+                                    .monospace()
+                                    .color(DIM),
+                            );
+                        });
+                    });
+                });
+                liquid_glass_finish(ui.painter(), card_resp.response.rect, RADIUS_BTN);
+                ui.add_space(6.0);
+            }
+            ui.add_space(12.0);
+            if pill_button(
+                ui,
+                "Close",
+                PillVariant::Secondary,
+                egui::vec2(160.0, 34.0),
+            )
+            .clicked()
+            {
+                is_open = false;
+            }
+            let rect = response;
+            liquid_glass_finish(ui.painter(), rect, RADIUS_PANEL);
+            ui.painter().rect_stroke(
+                rect,
+                RADIUS_PANEL as f32,
+                egui::Stroke::new(1.2, EDGE_RIM.gamma_multiply(0.7)),
+                egui::StrokeKind::Outside,
+            );
         });
+    if !is_open {
+        open.0 = false;
+    }
+}
+
+fn banner_tile(ui: &mut egui::Ui, title: &str, body: &str, accent: egui::Color32) {
+    let frame = liquid_glass_frame(egui::Margin::same(14), RADIUS_BTN);
+    let response = frame.show(ui, |ui| {
+        ui.set_min_width(272.0);
+        ui.label(egui::RichText::new(title).size(16.0).color(accent).strong());
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(body).size(13.0).color(DIM));
+    });
+    liquid_glass_finish(ui.painter(), response.response.rect, RADIUS_BTN);
 }
 
 fn draw_world_setup(
@@ -1065,8 +1281,7 @@ fn draw_worldgen_overlay(
     state: Option<Res<State<AppState>>>,
     boot: Res<WorldGenBoot>,
     params: Res<WorldSetupParams>,
-    titles: Res<MainMenuTitleAssets>,
-    images: Res<Assets<Image>>,
+    titles: Res<MainMenuTitleTextures>,
     mut menu_command: ResMut<MenuCommand>,
 ) {
     let Some(state) = state else {
@@ -1075,16 +1290,8 @@ fn draw_worldgen_overlay(
     if *state.get() != AppState::WorldGen {
         return;
     }
-    let bg_tex = titles.loading_background.as_ref().and_then(|handle| {
-        images
-            .get(handle)
-            .map(|_| contexts.add_image(bevy_egui::EguiTextureHandle::Strong(handle.clone())))
-    });
-    let spinner_tex = titles.loading_spinner.as_ref().and_then(|handle| {
-        images
-            .get(handle)
-            .map(|_| contexts.add_image(bevy_egui::EguiTextureHandle::Strong(handle.clone())))
-    });
+    let bg_tex = titles.loading_background;
+    let spinner_tex = titles.loading_spinner;
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
     };
@@ -1194,18 +1401,15 @@ fn draw_pause_menu(
             .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -36.0))
             .order(egui::Order::Middle)
             .show(ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(PANEL_FILL)
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .stroke(egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.35)))
-                    .inner_margin(egui::Margin::symmetric(18, 10))
-                    .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new("Settings open — Esc returns to pause menu")
-                                .size(14.0)
-                                .color(DIM),
-                        );
-                    });
+                let frame = liquid_glass_frame(egui::Margin::symmetric(18, 10), RADIUS_BTN);
+                let response = frame.show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Settings open — Esc returns to pause menu")
+                            .size(14.0)
+                            .color(DIM),
+                    );
+                });
+                liquid_glass_finish(ui.painter(), response.response.rect, RADIUS_BTN);
             });
         return;
     }
@@ -1214,64 +1418,104 @@ fn draw_pause_menu(
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            egui::Frame::NONE
-                .fill(PANEL_FILL)
-                .corner_radius(egui::CornerRadius::same(12))
-                .stroke(egui::Stroke::new(1.5, ACCENT.gamma_multiply(0.5)))
-                .inner_margin(egui::Margin::same(32))
-                .show(ui, |ui| {
-                    ui.set_min_width(300.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            egui::RichText::new("\u{23f8} PAUSED")
-                                .size(28.0)
-                                .color(ACCENT)
-                                .strong(),
+            let frame = liquid_glass_frame(egui::Margin::same(32), RADIUS_PANEL);
+            let response = frame.show(ui, |ui| {
+                ui.set_min_width(300.0);
+                ui.vertical_centered(|ui| {
+                    section_header(ui, "Paused", Some("Space / Esc — resume"));
+                    ui.label(
+                        egui::RichText::new("\u{23f8} PAUSED")
+                            .size(28.0)
+                            .color(EDGE_RIM)
+                            .strong(),
+                    );
+                    ui.label(
+                        egui::RichText::new("Space / Esc — resume")
+                            .size(13.0)
+                            .color(DIM)
+                            .italics(),
+                    );
+                    ui.add_space(16.0);
+                    if pill_button(
+                        ui,
+                        "\u{25b6}  Resume",
+                        PillVariant::Primary,
+                        egui::vec2(260.0, 44.0),
+                    )
+                    .clicked()
+                    {
+                        let server_attach = attach_mode
+                            .as_deref()
+                            .is_some_and(|attach| *attach == crate::AttachMode::Server);
+                        resume_from_pause_menu(
+                            &mut mode,
+                            game_speed.as_deref_mut(),
+                            server_attach,
+                            bridge.as_deref(),
+                            &mut pending_speed,
                         );
-                        ui.label(
-                            egui::RichText::new("Space / Esc — resume")
-                                .size(13.0)
-                                .color(DIM)
-                                .italics(),
-                        );
-                        ui.add_space(16.0);
-                        if menu_button(ui, "\u{25b6}  Resume").clicked() {
-                            let server_attach = attach_mode
-                                .as_deref()
-                                .is_some_and(|attach| *attach == crate::AttachMode::Server);
-                            resume_from_pause_menu(
-                                &mut mode,
-                                game_speed.as_deref_mut(),
-                                server_attach,
-                                bridge.as_deref(),
-                                &mut pending_speed,
-                            );
+                    }
+                    ui.add_space(6.0);
+                    if pill_button(
+                        ui,
+                        "\u{2699}  Settings",
+                        PillVariant::Secondary,
+                        egui::vec2(260.0, 44.0),
+                    )
+                    .clicked()
+                    {
+                        if let Some(settings) = game_settings.as_mut() {
+                            settings.open = true;
+                            settings.active_tab = crate::settings_ui::SettingsTab::Graphics;
                         }
-                        ui.add_space(6.0);
-                        if menu_button(ui, "\u{2699}  Settings").clicked() {
-                            if let Some(settings) = game_settings.as_mut() {
-                                settings.open = true;
-                                settings.active_tab = crate::settings_ui::SettingsTab::Graphics;
-                            }
-                            settings_open.0 = true;
-                            command.action = MainMenuCommand::OpenSettings;
-                        }
-                        ui.add_space(6.0);
-                        if menu_button(ui, "\u{1f4be}  Save/Load").clicked() {
-                            command.action = MainMenuCommand::OpenSavePanel;
-                            save_panel.visible = true;
-                        }
-                        if menu_button(ui, "\u{1f30d}  Main Menu").clicked() {
-                            command.action = MainMenuCommand::ExitToMainMenu;
-                        }
-                        ui.add_space(14.0);
-                        ui.separator();
-                        ui.add_space(10.0);
-                        if menu_button(ui, "✕  Quit").clicked() {
-                            exit.write(AppExit::Success);
-                        }
-                    });
+                        settings_open.0 = true;
+                        command.action = MainMenuCommand::OpenSettings;
+                    }
+                    ui.add_space(6.0);
+                    if pill_button(
+                        ui,
+                        "\u{1f4be}  Save/Load",
+                        PillVariant::Secondary,
+                        egui::vec2(260.0, 44.0),
+                    )
+                    .clicked()
+                    {
+                        command.action = MainMenuCommand::OpenSavePanel;
+                        save_panel.visible = true;
+                    }
+                    if pill_button(
+                        ui,
+                        "\u{1f30d}  Main Menu",
+                        PillVariant::Secondary,
+                        egui::vec2(260.0, 44.0),
+                    )
+                    .clicked()
+                    {
+                        command.action = MainMenuCommand::ExitToMainMenu;
+                    }
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+                    if pill_button(
+                        ui,
+                        "✕  Quit",
+                        PillVariant::Danger,
+                        egui::vec2(260.0, 44.0),
+                    )
+                    .clicked()
+                    {
+                        exit.write(AppExit::Success);
+                    }
                 });
+            });
+            let rect = response.response.rect;
+            liquid_glass_finish(ui.painter(), rect, RADIUS_PANEL);
+            ui.painter().rect_stroke(
+                rect,
+                RADIUS_PANEL as f32,
+                egui::Stroke::new(1.2, EDGE_RIM),
+                egui::StrokeKind::Outside,
+            );
         });
 }
 

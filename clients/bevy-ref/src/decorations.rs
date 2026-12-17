@@ -16,7 +16,9 @@ use bevy::prelude::*;
 use std::f32::consts::TAU;
 
 use crate::pbr_materials::{procedural_pom_material, ProceduralSurfaceKind};
-use crate::terrain::{hash, terrain_height, HEIGHT_SCALE, WATER_LEVEL};
+use crate::terrain::{
+    active_height_scale, active_water_level, active_world_size, hash, terrain_height,
+};
 
 /// Gentle wind sway animation parameters for tree crowns and bushes.
 #[derive(Component, Clone, Copy)]
@@ -288,11 +290,23 @@ fn build_weathered_boulder(radius: f32, seed: f32, snowy: bool) -> Mesh {
     mesh
 }
 
+#[derive(Component, Debug, Clone, Copy)]
+pub struct SandboxDecoration;
+
 pub fn spawn_decorations(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    spawn_decorations_for_active_field(&mut commands, &mut meshes, &mut images, &mut materials);
+}
+
+pub fn spawn_decorations_for_active_field(
+    commands: &mut Commands,
+    meshes: &mut ResMut<Assets<Mesh>>,
+    mut images: &mut ResMut<Assets<Image>>,
+    mut materials: &mut ResMut<Assets<StandardMaterial>>,
 ) {
     let bark_mat = procedural_pom_material(&mut images, &mut materials, ProceduralSurfaceKind::Bark);
     let rock_mat = procedural_pom_material(&mut images, &mut materials, ProceduralSurfaceKind::Rock);
@@ -326,23 +340,33 @@ pub fn spawn_decorations(
     let snowy_boulder = meshes.add(build_weathered_boulder(1.6, 5.3, true));
     let bush_mesh = meshes.add(build_foliage_lobe(0.85, 9.1, [0.20, 0.44, 0.15]));
 
-    for x in (20..236).step_by(20) {
-        for z in (20..236).step_by(20) {
-            let jitter_x = (hash(x as f32 * 0.71, z as f32 * 0.33) - 0.5) * 10.0;
-            let jitter_z = (hash(x as f32 * 0.29, z as f32 * 0.83) - 0.5) * 10.0;
-            let sx = (x as f32 + jitter_x).clamp(8.0, 248.0);
-            let sz = (z as f32 + jitter_z).clamp(8.0, 248.0);
-            let world_x = sx - 128.0;
-            let world_z = sz - 128.0;
+    let world_size = active_world_size();
+    let half = world_size * 0.5;
+    let min = 20.0_f32;
+    let max = (world_size - 20.0).max(min + 1.0);
+    let step = ((world_size / 12.8).round() as i32).clamp(12, 28) as usize;
+    let mut x = min as i32;
+    while (x as f32) <= max {
+        let mut z = min as i32;
+        while (z as f32) <= max {
+            let xf = x as f32;
+            let zf = z as f32;
+            let jitter_x = (hash(xf * 0.71, zf * 0.33) - 0.5) * 10.0;
+            let jitter_z = (hash(xf * 0.29, zf * 0.83) - 0.5) * 10.0;
+            let sx = (xf + jitter_x).clamp(8.0, (world_size - 8.0).max(8.0));
+            let sz = (zf + jitter_z).clamp(8.0, (world_size - 8.0).max(8.0));
+            let world_x = sx - half;
+            let world_z = sz - half;
             let height = terrain_height(sx, sz);
-            if height <= WATER_LEVEL + 1.2 {
+            if height <= active_water_level() + 1.2 {
+                z += step as i32;
                 continue;
             }
 
             let noise = hash(sx * 0.31, sz * 0.17);
             let yaw = hash(sx * 0.53, sz * 0.41) * TAU;
             let scale = 0.85 + hash(sx * 0.19, sz * 0.67) * 0.55;
-            let elev_norm = height / HEIGHT_SCALE;
+            let elev_norm = height / active_height_scale().max(1.0);
 
             if noise > 0.52 && elev_norm < 0.72 {
                 // Conifer at higher elevations, Broadleaf Oak in temperate lowlands
@@ -352,6 +376,7 @@ pub fn spawn_decorations(
                 if is_conifer {
                     commands
                         .spawn((
+                            SandboxDecoration,
                             Transform::from_xyz(world_x, height - 0.15, world_z)
                                 .with_rotation(root_rot)
                                 .with_scale(Vec3::splat(scale)),
@@ -392,6 +417,7 @@ pub fn spawn_decorations(
                     // Broadleaf Oak: tapered trunk + 4 angled primary limbs + 7 asymmetric foliage lobes
                     commands
                         .spawn((
+                            SandboxDecoration,
                             Transform::from_xyz(world_x, height - 0.15, world_z)
                                 .with_rotation(root_rot)
                                 .with_scale(Vec3::splat(scale)),
@@ -456,6 +482,7 @@ pub fn spawn_decorations(
                     mossy_boulder.clone()
                 };
                 commands.spawn((
+                    SandboxDecoration,
                     Mesh3d(mesh),
                     MeshMaterial3d(rock_mat.clone()),
                     Transform::from_xyz(world_x, height + 0.35 * scale, world_z)
@@ -466,6 +493,7 @@ pub fn spawn_decorations(
                 // Lowland shrub / bush with subtle wind sway
                 let rot = Quat::from_rotation_y(yaw);
                 commands.spawn((
+                    SandboxDecoration,
                     Mesh3d(bush_mesh.clone()),
                     MeshMaterial3d(foliage_mat.clone()),
                     Transform::from_xyz(world_x, height + 0.35, world_z)
@@ -479,6 +507,8 @@ pub fn spawn_decorations(
                     },
                 ));
             }
+            z += step as i32;
         }
+        x += step as i32;
     }
 }

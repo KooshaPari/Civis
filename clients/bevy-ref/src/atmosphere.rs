@@ -3,7 +3,7 @@ use bevy::pbr::{Atmosphere, AtmosphereSettings, ScatteringMedium};
 use bevy::prelude::*;
 use std::f32::consts::{PI, TAU};
 
-use crate::terrain::{lerp, WATER_LEVEL};
+use crate::terrain::{active_water_level, active_world_size, lerp};
 
 const DAY_LENGTH_SECONDS: f32 = 10.0 * 60.0;
 const STAR_COUNT: usize = 240;
@@ -160,13 +160,15 @@ pub fn setup_atmosphere(
         Transform::from_xyz(128.0, 20.0, 128.0),
     ));
 
+    let world_size = active_world_size();
+    let water_level = active_water_level();
     commands.spawn((
         WaterSurface,
         Mesh3d(
             meshes.add(Mesh::from(
                 bevy::math::primitives::Plane3d::default()
                     .mesh()
-                    .size(256.0, 256.0),
+                    .size(world_size, world_size),
             )),
         ),
         MeshMaterial3d(materials.add(StandardMaterial {
@@ -182,7 +184,7 @@ pub fn setup_atmosphere(
             alpha_mode: AlphaMode::Blend,
             ..default()
         })),
-        Transform::from_xyz(0.0, WATER_LEVEL - 0.8, 0.0),
+        Transform::from_xyz(0.0, water_level - 0.12, 0.0),
     ));
 
     let star_mesh = meshes.add(Mesh::from(bevy::math::primitives::Sphere { radius: 1.0 }));
@@ -236,8 +238,10 @@ pub fn animate_water(
         let delta = time.delta_secs() / DAY_LENGTH_SECONDS;
         cycle.time_of_day = (cycle.time_of_day + delta).fract();
     }
+    let base_y = active_water_level() - 0.12;
     for mut transform in &mut query {
-        transform.translation.y = WATER_LEVEL - 0.8 + (time.elapsed_secs() * 1.6).sin() * 0.06;
+        // Keep water aligned to active generated terrain level; small ripple only.
+        transform.translation.y = base_y + (time.elapsed_secs() * 1.6).sin() * 0.04;
     }
 }
 

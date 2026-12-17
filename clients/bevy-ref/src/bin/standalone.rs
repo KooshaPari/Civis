@@ -22,14 +22,17 @@ use civ_bevy_ref::{
         WaterSurface,
     },
     camera::{camera_input, update_camera, CameraRig},
-    decorations::{animate_foliage_wind, spawn_decorations},
+    decorations::{animate_foliage_wind, spawn_decorations_for_active_field, SandboxDecoration},
     gpu_features::GpuFeaturesPlugin,
     live_attach::LiveAttachPlugin,
     native_backend::native_render_plugin,
     native_window_lifecycle::NativeWindowLifecyclePlugin,
     post_fx::PostFxSettings,
     resolve_attach_mode_from_env,
-    terrain::{terrain_mesh, WORLD_SIZE},
+    terrain::{
+        active_water_level, active_world_size, bedrock_underside_mesh_for_size,
+        install_generated_field, terrain_edge_skirt_mesh, terrain_mesh,
+    },
     AttachMode,
 };
 
@@ -119,14 +122,13 @@ fn main() {
         .add_plugins(civ_bevy_ref::minimap::MinimapPlugin)
         .init_resource::<civ_bevy_ref::game_ui::GameUiSnapshot>()
         .add_systems(Startup, setup_atmosphere)
+        .add_systems(Startup, setup_camera)
+        // Rebuild sandbox terrain from the active NewWorldDraft when world generation starts.
+        // This ensures the 3D world matches the preview minimap/settings and provides a
+        // LocalTerrainReady marker for the WorldGen -> Playing readiness gate.
         .add_systems(
-            Startup,
-            (
-                setup_camera,
-                setup_sandbox_terrain.run_if(in_sandbox_attach_mode),
-                spawn_decorations.run_if(in_sandbox_attach_mode),
-            )
-                .chain(),
+            OnEnter(AppState::WorldGen),
+            rebuild_sandbox_world.run_if(in_sandbox_attach_mode),
         )
         .add_systems(Update, (attach_camera_atmosphere, camera_input))
         // The title screen covers the viewport with `title-bg.png`. Running the
@@ -388,6 +390,9 @@ fn in_sandbox_attach_mode(mode: Res<AttachMode>) -> bool {
     *mode == AttachMode::Standalone
 }
 
+#[derive(Component, Debug, Clone, Copy)]
+struct SandboxTerrain;
+
 fn setup_camera(mut commands: Commands) {
     commands.spawn((
         Camera3d::default(),
@@ -399,33 +404,36 @@ fn setup_camera(mut commands: Commands) {
     ));
 }
 
-#[cfg(feature = "pbr-textures")]
-fn setup_sandbox_terrain(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    biome_materials: Res<civ_bevy_ref::materials::BiomeMaterials>,
-) {
-    let terrain = terrain_mesh();
-    let centre_h = terrain_height(WORLD_SIZE * 0.5, WORLD_SIZE * 0.5);
-    let biome = civ_bevy_ref::terrain::pbr_biome_at_height(centre_h);
-    commands.spawn((
-        Mesh3d(meshes.add(terrain)),
-        civ_bevy_ref::menus::LocalTerrainReady,
-        MeshMaterial3d(biome_materials.handle(biome).clone()),
-        Transform::from_xyz(0.0, 0.0, 0.0),
-    ));
-
-    spawn_sandbox_water(&mut commands, &mut meshes, &mut materials);
-}
-
-#[cfg(not(feature = "pbr-textures"))]
-fn setup_sandbox_terrain(
+fn rebuild_sandbox_world(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    draft: Res<civ_bevy_ref::new_world_ui::NewWorldDraft>,
+    old_terrain: Query<Entity, With<SandboxTerrain>>,
+    old_decor: Query<Entity, With<SandboxDecoration>>,
+    old_water: Query<Entity, With<WaterSurface>>,
 ) {
+    for e in &old_terrain {
+        commands.entity(e).despawn();
+    }
+    for e in &old_decor {
+        commands.entity(e).despawn();
+    }
+    for e in &old_water {
+        commands.entity(e).despawn();
+    }
+
+    let field = civ_voxel::terrain_gen::generate_world_field(
+        &draft.spec,
+        draft.spec.world_size.grid_res(),
+        None,
+        |_, _, _| {},
+    );
+    install_generated_field(&field);
+    let world_size = active_world_size();
+    let water_level = active_water_level();
+
     let terrain = terrain_mesh();
     let terrain_mat = civ_bevy_ref::pbr_materials::procedural_pom_material(
         &mut images,
@@ -433,38 +441,57 @@ fn setup_sandbox_terrain(
         civ_bevy_ref::pbr_materials::ProceduralSurfaceKind::Terrain,
     );
     commands.spawn((
+        SandboxTerrain,
         Mesh3d(meshes.add(terrain)),
         civ_bevy_ref::menus::LocalTerrainReady,
         MeshMaterial3d(terrain_mat),
         Transform::from_xyz(0.0, 0.0, 0.0),
     ));
 
+    // Watertight side skirts down to bedrock y=-4.0 (no boundary gaps).
+    commands.spawn((
+        SandboxTerrain,
+        Mesh3d(meshes.add(terrain_edge_skirt_mesh())),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.28, 0.24, 0.20),
+            perceptual_roughness: 0.96,
+            ..default()
+        })),
+        Transform::IDENTITY,
+    ));
+
     // Flat dark bedrock underside with glowing emissive lava veins.
     let bedrock_mat = civ_bevy_ref::terrain::bedrock_underside_material(&mut images, &mut materials);
     commands.spawn((
-        Mesh3d(meshes.add(civ_bevy_ref::terrain::bedrock_underside_mesh())),
+        SandboxTerrain,
+        Mesh3d(meshes.add(bedrock_underside_mesh_for_size(world_size))),
         MeshMaterial3d(bedrock_mat),
         Transform::IDENTITY,
     ));
 
-    spawn_sandbox_water(&mut commands, &mut meshes, &mut materials);
+    spawn_sandbox_water(&mut commands, &mut meshes, &mut materials, world_size, water_level);
+    spawn_decorations_for_active_field(&mut commands, &mut meshes, &mut images, &mut materials);
 }
 
+#[cfg(feature = "pbr-textures")]
 fn spawn_sandbox_water(
     commands: &mut Commands,
     meshes: &mut ResMut<Assets<Mesh>>,
     materials: &mut ResMut<Assets<StandardMaterial>>,
+    world_size: f32,
+    water_level: f32,
 ) {
-    let water_size = WORLD_SIZE * 1.05;
     commands.spawn((
-        Mesh3d(meshes.add(Cuboid::new(water_size, 0.2, water_size))),
+        SandboxTerrain,
+        Mesh3d(meshes.add(Cuboid::new(world_size, 0.2, world_size))),
         MeshMaterial3d(materials.add(StandardMaterial {
             base_color: Color::srgba(0.12, 0.35, 0.62, 0.55),
             alpha_mode: AlphaMode::Blend,
             perceptual_roughness: 0.2,
             ..default()
         })),
-        Transform::from_xyz(0.0, -0.1, 0.0),
+        // Exact bounds; slightly below sea level to avoid z-fighting or gaps.
+        Transform::from_xyz(0.0, water_level - 0.12, 0.0),
         WaterSurface,
     ));
 }

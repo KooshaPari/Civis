@@ -604,7 +604,9 @@ mod tests {
             keys.press(KeyCode::KeyQ);
         }
         app.update();
-        assert!((app.world().resource::<CameraRig>().yaw - (base.yaw + YAW_SPEED * dt)).abs() < 1e-4);
+        assert!(
+            (app.world().resource::<CameraRig>().yaw - (base.yaw + YAW_SPEED * dt)).abs() < 1e-4
+        );
 
         let mut app = camera_input_app();
         app.world_mut()
@@ -615,7 +617,9 @@ mod tests {
             keys.press(KeyCode::KeyE);
         }
         app.update();
-        assert!((app.world().resource::<CameraRig>().yaw - (base.yaw - YAW_SPEED * dt)).abs() < 1e-4);
+        assert!(
+            (app.world().resource::<CameraRig>().yaw - (base.yaw - YAW_SPEED * dt)).abs() < 1e-4
+        );
 
         let mut app = camera_input_app();
         app.world_mut()
@@ -674,7 +678,10 @@ mod tests {
             keys.press(KeyCode::Equal);
         }
         app.update();
-        assert_eq!(app.world().resource::<CameraRig>().distance, MIN_ORBIT_DISTANCE);
+        assert_eq!(
+            app.world().resource::<CameraRig>().distance,
+            MIN_ORBIT_DISTANCE
+        );
 
         app.world_mut().resource_mut::<CameraRig>().distance = MAX_ORBIT_DISTANCE;
         {
@@ -687,7 +694,10 @@ mod tests {
             });
         }
         app.update();
-        assert_eq!(app.world().resource::<CameraRig>().distance, MAX_ORBIT_DISTANCE);
+        assert_eq!(
+            app.world().resource::<CameraRig>().distance,
+            MAX_ORBIT_DISTANCE
+        );
     }
 
     /// Reset (Home key) restores the rig to CameraRig::default() in one shot.

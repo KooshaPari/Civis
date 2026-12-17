@@ -283,7 +283,11 @@ fn main() {
         .insert_resource(OrbitCamera::from_target(CameraTarget::default()))
         .add_systems(
             Startup,
-            (setup, setup_atmosphere, log_startup_lighting.after(setup_atmosphere)),
+            (
+                setup,
+                setup_atmosphere,
+                log_startup_lighting.after(setup_atmosphere),
+            ),
         );
     #[cfg(feature = "egui")]
     {

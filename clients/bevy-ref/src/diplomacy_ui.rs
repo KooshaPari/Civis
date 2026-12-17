@@ -257,7 +257,10 @@ impl Plugin for DiplomacyUiPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<DiplomacyState>()
             .add_systems(Update, toggle_diplomacy_panel)
-            .add_systems(EguiPrimaryContextPass, draw_diplomacy_panel.run_if(in_state(crate::menus::AppState::Playing)));
+            .add_systems(
+                EguiPrimaryContextPass,
+                draw_diplomacy_panel.run_if(in_state(crate::menus::AppState::Playing)),
+            );
     }
 }
 

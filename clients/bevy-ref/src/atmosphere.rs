@@ -153,10 +153,15 @@ pub fn log_startup_lighting(
     cycle: Res<DayNightCycle>,
     sun: Query<&DirectionalLight, With<SunLight>>,
 ) {
-    let sun_lux = sun.single().map(|light| light.illuminance).unwrap_or(f32::NAN);
+    let sun_lux = sun
+        .single()
+        .map(|light| light.illuminance)
+        .unwrap_or(f32::NAN);
     info!(
         "civis lighting startup: ambient_brightness={} sun_illuminance={} time_of_day={}",
-        ambient.brightness, sun_lux, cycle.time_of_day()
+        ambient.brightness,
+        sun_lux,
+        cycle.time_of_day()
     );
 }
 

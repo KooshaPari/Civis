@@ -416,7 +416,9 @@ impl Plugin for GameUiPlugin {
                 // via add_systems(Startup, …) below) — re-applying every frame
                 // causes a "broken lightbulb" flicker between text rendering and
                 // the panel chrome texture paint.
-                (load_tool_icons, load_hud_panel, draw_game_ui).chain().run_if(in_state(crate::menus::AppState::Playing)),
+                (load_tool_icons, load_hud_panel, draw_game_ui)
+                    .chain()
+                    .run_if(in_state(crate::menus::AppState::Playing)),
             );
 
         // Apply the keycap theme exactly once at Startup so per-frame theme

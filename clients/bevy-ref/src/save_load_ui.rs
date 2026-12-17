@@ -196,21 +196,18 @@ fn render_save_slot_browser(
                             "SAVE / LOAD",
                             Some("Local save slots in saves/"),
                         );
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if crate::ui_theme::pill_button(
-                                    ui,
-                                    "Back",
-                                    crate::ui_theme::PillVariant::Secondary,
-                                    egui::vec2(84.0, 32.0),
-                                )
-                                .clicked()
-                                {
-                                    open = false;
-                                }
-                            },
-                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if crate::ui_theme::pill_button(
+                                ui,
+                                "Back",
+                                crate::ui_theme::PillVariant::Secondary,
+                                egui::vec2(84.0, 32.0),
+                            )
+                            .clicked()
+                            {
+                                open = false;
+                            }
+                        });
                     });
                     ui.add_space(6.0);
                     crate::ui_theme::hairline(ui);

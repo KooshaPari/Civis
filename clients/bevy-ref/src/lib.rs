@@ -106,8 +106,6 @@ pub mod material_brush_ui;
 pub mod materials;
 #[cfg(all(feature = "bevy", feature = "egui"))]
 pub mod menus;
-#[cfg(all(feature = "bevy", feature = "egui"))]
-pub mod new_world_ui;
 #[cfg(feature = "bevy")]
 pub mod minimap;
 #[cfg(feature = "bevy")]
@@ -116,6 +114,8 @@ pub mod native_backend;
 pub mod native_renderer;
 #[cfg(feature = "bevy")]
 pub mod native_window_lifecycle;
+#[cfg(all(feature = "bevy", feature = "egui"))]
+pub mod new_world_ui;
 #[cfg(all(feature = "bevy", feature = "egui"))]
 pub mod notifications;
 #[cfg(all(feature = "bevy", feature = "voxel"))]

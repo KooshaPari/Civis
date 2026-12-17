@@ -9,9 +9,8 @@ use std::f32::consts::TAU;
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts};
 use civ_voxel::terrain_gen::{
-    generate_world_field, render_preview_rgba, ClimatePreset, CompositeSeed,
-    GeneratedTerrainField, StartingEra, UniverseTheme, WorldEngineStyle, WorldGenSpec,
-    WorldSizePreset,
+    generate_world_field, render_preview_rgba, ClimatePreset, CompositeSeed, GeneratedTerrainField,
+    StartingEra, UniverseTheme, WorldEngineStyle, WorldGenSpec, WorldSizePreset,
 };
 
 use crate::menus::{
@@ -189,7 +188,10 @@ pub fn draw_atmospheric_backdrop(ctx: &egui::Context, id_salt: &str, elapsed: f3
                 let y0 = egui::lerp(rect.top()..=rect.bottom(), t0);
                 let y1 = egui::lerp(rect.top()..=rect.bottom(), t1) + 1.0;
                 painter.rect_filled(
-                    egui::Rect::from_min_max(egui::pos2(rect.left(), y0), egui::pos2(rect.right(), y1)),
+                    egui::Rect::from_min_max(
+                        egui::pos2(rect.left(), y0),
+                        egui::pos2(rect.right(), y1),
+                    ),
                     0.0,
                     color,
                 );
@@ -211,7 +213,9 @@ pub fn draw_atmospheric_backdrop(ctx: &egui::Context, id_salt: &str, elapsed: f3
 
             for idx in 0..24u32 {
                 let f = idx as f32;
-                let fx = ((f * 0.371 + elapsed * 0.008 * (1.0 + (idx % 3) as f32 * 0.3)) % 1.0 + 1.0) % 1.0;
+                let fx = ((f * 0.371 + elapsed * 0.008 * (1.0 + (idx % 3) as f32 * 0.3)) % 1.0
+                    + 1.0)
+                    % 1.0;
                 let fy = ((f * 0.619 + (elapsed * 0.05 + f).sin() * 0.01) % 0.72 + 0.72) % 0.72;
                 let twinkle = ((elapsed * 1.4 + f * 2.1).sin() * 0.5 + 0.5) * 90.0 + 25.0;
                 let pos = egui::pos2(
@@ -806,8 +810,8 @@ pub fn draw_loading_overlay(
                                     .rotate(angle, egui::vec2(0.5, 0.5)),
                             );
                         } else {
-                            let (spin_rect, _) =
-                                ui.allocate_exact_size(egui::vec2(56.0, 56.0), egui::Sense::hover());
+                            let (spin_rect, _) = ui
+                                .allocate_exact_size(egui::vec2(56.0, 56.0), egui::Sense::hover());
                             let painter = ui.painter_at(spin_rect);
                             let center = spin_rect.center();
                             let radius = 22.0;
@@ -821,13 +825,13 @@ pub fn draw_loading_overlay(
                             let pts: Vec<egui::Pos2> = (0..=segs)
                                 .map(|i| {
                                     let a = start_angle + (i as f32 / segs as f32) * (TAU * 0.35);
-                                    egui::pos2(center.x + a.cos() * radius, center.y + a.sin() * radius)
+                                    egui::pos2(
+                                        center.x + a.cos() * radius,
+                                        center.y + a.sin() * radius,
+                                    )
                                 })
                                 .collect();
-                            painter.add(egui::Shape::line(
-                                pts,
-                                egui::Stroke::new(3.5, KC_ACCENT),
-                            ));
+                            painter.add(egui::Shape::line(pts, egui::Stroke::new(3.5, KC_ACCENT)));
                         }
 
                         ui.add_space(14.0);
@@ -860,13 +864,14 @@ pub fn draw_loading_overlay(
 
                             ui.horizontal_wrapped(|ui| {
                                 for (i, label) in LOADING_STAGES.iter().enumerate() {
-                                    let (prefix, color) = if i < loading.stage_index || loading.completed_stages {
-                                        ("\u{2713} ", KC_ACCENT)
-                                    } else if i == loading.stage_index {
-                                        ("\u{25cf} ", TEXT)
-                                    } else {
-                                        ("\u{25cb} ", DIM)
-                                    };
+                                    let (prefix, color) =
+                                        if i < loading.stage_index || loading.completed_stages {
+                                            ("\u{2713} ", KC_ACCENT)
+                                        } else if i == loading.stage_index {
+                                            ("\u{25cf} ", TEXT)
+                                        } else {
+                                            ("\u{25cb} ", DIM)
+                                        };
                                     ui.label(
                                         egui::RichText::new(format!("{prefix}{label}"))
                                             .color(color)

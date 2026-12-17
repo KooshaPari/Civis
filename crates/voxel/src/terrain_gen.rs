@@ -640,8 +640,7 @@ impl CompositeSeed {
     #[must_use]
     pub fn effective_seed(&self) -> u64 {
         let mixed = splitmix64(
-            self.base_value
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            self.base_value.wrapping_mul(0x9E37_79B9_7F4A_7C15)
                 ^ self.tail_value.rotate_left(23)
                 ^ 0xC1F1_5EED_D3AD_BEEF,
         );
@@ -772,7 +771,13 @@ impl OsmHeightmapSource {
         }
         let cleaned = elevations
             .into_iter()
-            .map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
+            .map(|v| {
+                if v.is_finite() {
+                    v.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
             .collect();
         Ok(Self {
             width,
@@ -814,7 +819,9 @@ impl OsmHeightmapSource {
 
         let magic = next_token(bytes, &mut idx).ok_or_else(|| "Empty PGM file.".to_string())?;
         if magic != "P2" && magic != "P5" {
-            return Err(format!("Unsupported PGM magic '{magic}' (expected P2 or P5)."));
+            return Err(format!(
+                "Unsupported PGM magic '{magic}' (expected P2 or P5)."
+            ));
         }
         let w: usize = next_token(bytes, &mut idx)
             .and_then(|s| s.parse().ok())
@@ -899,11 +906,7 @@ impl OsmHeightmapSource {
         let mut elevations = Vec::with_capacity(width * height);
         for row in rows {
             for v in row {
-                let norm = if needs_norm {
-                    (v - min_v) / span
-                } else {
-                    v
-                };
+                let norm = if needs_norm { (v - min_v) / span } else { v };
                 elevations.push(norm.clamp(0.0, 1.0));
             }
         }
@@ -1040,7 +1043,9 @@ pub fn sample_style_elevation_norm(
             // Soft terracing for realistic highland plateaus and stepped basins.
             let terraced = (macro_h * 6.0).floor() / 6.0 * 0.35 + macro_h * 0.65;
             let ridges = ridged_fbm2(wx * 8.5, wz * 8.5, 5, seed ^ 0xAABB);
-            let canyon_carve = (1.0 - ((fbm2(wx * 4.2, wz * 4.2, 4, seed ^ 0xCCDD) - 0.5).abs() * 6.0).clamp(0.0, 1.0)) * 0.22;
+            let canyon_carve = (1.0
+                - ((fbm2(wx * 4.2, wz * 4.2, 4, seed ^ 0xCCDD) - 0.5).abs() * 6.0).clamp(0.0, 1.0))
+                * 0.22;
             let h = (0.18 + terraced * 0.58 + ridges * 0.32 - canyon_carve) * (0.25 + 0.75 * edge);
             h.clamp(0.0, 1.0)
         }
@@ -1097,8 +1102,10 @@ impl GeneratedTerrainField {
         let z1 = (z0 + 1).min(g - 1);
         let tx = gx - x0 as f32;
         let tz = gz - z0 as f32;
-        let a = self.heights[z0 * g + x0] + (self.heights[z0 * g + x1] - self.heights[z0 * g + x0]) * tx;
-        let b = self.heights[z1 * g + x0] + (self.heights[z1 * g + x1] - self.heights[z1 * g + x0]) * tx;
+        let a = self.heights[z0 * g + x0]
+            + (self.heights[z0 * g + x1] - self.heights[z0 * g + x0]) * tx;
+        let b = self.heights[z1 * g + x0]
+            + (self.heights[z1 * g + x1] - self.heights[z1 * g + x0]) * tx;
         a + (b - a) * tz
     }
 
@@ -1195,7 +1202,8 @@ where
         seed,
     );
 
-    let spawn_focus_xz = find_best_spawn_focus(&heights, &biomes, grid, world_extent_m, water_level_m);
+    let spawn_focus_xz =
+        find_best_spawn_focus(&heights, &biomes, grid, world_extent_m, water_level_m);
     let land_count = heights.iter().filter(|&&h| h >= water_level_m).count();
     let land_fraction = land_count as f32 / heights.len() as f32;
     let peak_elevation_m = heights.iter().copied().fold(0.0_f32, f32::max);
@@ -1204,9 +1212,16 @@ where
         "No local OSM/heightmap file selected; using procedural coastal valley fallback."
             .to_string()
     } else if let Some(osm) = osm.filter(|_| spec.world_style == WorldEngineStyle::OsmImport) {
-        format!("Imported {} ({}x{})", osm.source_name, osm.width, osm.height)
+        format!(
+            "Imported {} ({}x{})",
+            osm.source_name, osm.width, osm.height
+        )
     } else {
-        format!("{} · {:.0}% land", spec.world_style.label(), land_fraction * 100.0)
+        format!(
+            "{} · {:.0}% land",
+            spec.world_style.label(),
+            land_fraction * 100.0
+        )
     };
 
     GeneratedTerrainField {
@@ -1360,7 +1375,11 @@ fn compute_flow_accumulation(heights: &[f32], grid: usize) -> Vec<f32> {
                 let nx = (x as isize + dx) as usize;
                 let nz = (z as isize + dz) as usize;
                 let ni = nz * grid + nx;
-                let dist = if dx != 0 && dz != 0 { std::f32::consts::SQRT_2 } else { 1.0 };
+                let dist = if dx != 0 && dz != 0 {
+                    std::f32::consts::SQRT_2
+                } else {
+                    1.0
+                };
                 let slope = (here - heights[ni]) / dist;
                 if slope > best_slope {
                     best_slope = slope;
@@ -1387,7 +1406,8 @@ fn carve_rivers_grid(
     for (h, &f) in heights.iter_mut().zip(flow.iter()) {
         if *h > water_level_m && f > river_threshold {
             count += 1;
-            let depth = (((f - river_threshold) / river_threshold).sqrt().min(1.5)) * 3.2 * strength;
+            let depth =
+                (((f - river_threshold) / river_threshold).sqrt().min(1.5)) * 3.2 * strength;
             *h = (*h - depth).max(water_level_m - 0.6);
         }
     }
@@ -1422,7 +1442,8 @@ fn classify_climate_and_biomes(
             let nx = x as f32 / (grid - 1) as f32;
             let i = z * grid + x;
             let h = heights[i];
-            let alt = ((h - water_level_m) / (height_scale - water_level_m).max(1.0)).clamp(0.0, 1.0);
+            let alt =
+                ((h - water_level_m) / (height_scale - water_level_m).max(1.0)).clamp(0.0, 1.0);
 
             let micro_t = (fbm2(nx * 6.0, nz * 6.0, 3, seed ^ 0x7171) - 0.5) * 0.16;
             let base_temp = (1.0 - lat * 0.85) - alt * 0.80 + micro_t;
@@ -1524,10 +1545,16 @@ fn find_best_spawn_focus(
         let idx = heights
             .iter()
             .enumerate()
-            .fold((0usize, f32::MIN), |acc, (i, &h)| if h > acc.1 { (i, h) } else { acc })
+            .fold(
+                (0usize, f32::MIN),
+                |acc, (i, &h)| if h > acc.1 { (i, h) } else { acc },
+            )
             .0;
         let cell = extent_m / (grid - 1) as f32;
-        return [(idx % grid) as f32 * cell - half, (idx / grid) as f32 * cell - half];
+        return [
+            (idx % grid) as f32 * cell - half,
+            (idx / grid) as f32 * cell - half,
+        ];
     }
     best_xz
 }
@@ -1671,7 +1698,10 @@ mod tests {
         let field = generate_world_field(&spec, 128, None, |_, _, _| {});
         let min_h = field.heights.iter().copied().fold(f32::MAX, f32::min);
         let max_h = field.heights.iter().copied().fold(f32::MIN, f32::max);
-        assert!(max_h - min_h > 60.0, "expected strong relief, got {min_h}..{max_h}");
+        assert!(
+            max_h - min_h > 60.0,
+            "expected strong relief, got {min_h}..{max_h}"
+        );
         assert!(field.summary.land_fraction > 0.15 && field.summary.land_fraction < 0.85);
         assert!(field.summary.river_cells > 0, "expected carved river cells");
 
@@ -1715,8 +1745,14 @@ mod tests {
                 let min_h = f.heights.iter().copied().fold(f32::MAX, f32::min);
                 let max_h = f.heights.iter().copied().fold(f32::MIN, f32::max);
                 let land = f.summary.land_fraction;
-                assert!(max_h - min_h > 25.0, "{style:?} seed {seed_base}: flat {min_h}..{max_h}");
-                assert!((0.08..=0.92).contains(&land), "{style:?} seed {seed_base}: land {land}");
+                assert!(
+                    max_h - min_h > 25.0,
+                    "{style:?} seed {seed_base}: flat {min_h}..{max_h}"
+                );
+                assert!(
+                    (0.08..=0.92).contains(&land),
+                    "{style:?} seed {seed_base}: land {land}"
+                );
             }
         }
     }
@@ -1731,7 +1767,11 @@ mod tests {
             let f = generate_world_field(&spec, 96, None, |_, _, _| {});
             let [sx, sz] = f.spawn_focus_xz;
             let h = f.sample_height_centered(sx, sz);
-            assert!(h >= f.water_level_m, "{style:?}: spawn {h} below water {}", f.water_level_m);
+            assert!(
+                h >= f.water_level_m,
+                "{style:?}: spawn {h} below water {}",
+                f.water_level_m
+            );
         }
     }
 
@@ -1756,8 +1796,18 @@ mod tests {
         let cold = |c: &[usize; 12]| {
             c[BIOME_TUNDRA as usize] + c[BIOME_TAIGA as usize] + c[BIOME_SNOW as usize]
         };
-        assert!(dry(&arid) > dry(&frozen), "arid {} vs frozen {}", dry(&arid), dry(&frozen));
-        assert!(cold(&frozen) > cold(&arid), "frozen {} vs arid {}", cold(&frozen), cold(&arid));
+        assert!(
+            dry(&arid) > dry(&frozen),
+            "arid {} vs frozen {}",
+            dry(&arid),
+            dry(&frozen)
+        );
+        assert!(
+            cold(&frozen) > cold(&arid),
+            "frozen {} vs arid {}",
+            cold(&frozen),
+            cold(&arid)
+        );
     }
 
     #[test]
@@ -1774,7 +1824,11 @@ mod tests {
     fn seed_parsing_trims_and_accepts_lowercase_tail() {
         let spec = WorldGenSpec::default();
         let c = CompositeSeed::from_spec(&spec);
-        let input = format!("  {}-{}  ", c.base_code.to_ascii_lowercase(), c.tail_code.to_ascii_lowercase());
+        let input = format!(
+            "  {}-{}  ",
+            c.base_code.to_ascii_lowercase(),
+            c.tail_code.to_ascii_lowercase()
+        );
         let parsed = CompositeSeed::parse_with_spec(&input, &spec);
         assert_eq!(parsed.composite.base_code, c.base_code);
         assert_eq!(parsed.tail_matches_settings, Some(true));

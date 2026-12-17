@@ -132,8 +132,10 @@ impl GameLawsPanel {
 
 impl Plugin for GameLawsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<GameLawsOpen>()
-            .add_systems(EguiPrimaryContextPass, draw_game_laws_panel.run_if(in_state(crate::menus::AppState::Playing)));
+        app.init_resource::<GameLawsOpen>().add_systems(
+            EguiPrimaryContextPass,
+            draw_game_laws_panel.run_if(in_state(crate::menus::AppState::Playing)),
+        );
     }
 }
 

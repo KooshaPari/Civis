@@ -1471,6 +1471,8 @@ mod tests {
     // something other than a plain file directly under the save root must be
     // refused before it is ever joined onto a path and read, otherwise the
     // integrity check becomes an arbitrary-file-read primitive.
+    // Only Unix can create the literal backslash filename used by this test.
+    #[cfg(unix)]
     #[test]
     fn fr_save_006_refusal_leaves_the_prior_save_untouched() {
         // The refusal above must not be destructive. `save_dir` writes every

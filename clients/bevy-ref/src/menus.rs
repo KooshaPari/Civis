@@ -323,6 +323,8 @@ impl Plugin for MenusPlugin {
             .init_resource::<OutcomeSessionGate>()
             .init_resource::<OutcomeOverlayState>()
             .init_resource::<MainMenuTitleAssets>()
+            .init_resource::<crate::new_world_ui::NewWorldDraft>()
+            .init_resource::<crate::new_world_ui::LoadingOverlayState>()
             .add_systems(Startup, load_main_menu_title_assets)
             .add_systems(
                 Update,
@@ -333,6 +335,7 @@ impl Plugin for MenusPlugin {
                 (
                     sync_app_state_with_game_mode,
                     consume_menu_commands,
+                    crate::new_world_ui::tick_loading_overlay,
                     advance_worldgen_to_playing,
                 )
                     .chain(),
@@ -341,8 +344,8 @@ impl Plugin for MenusPlugin {
                 EguiPrimaryContextPass,
                 (
                     draw_main_menu,
-                    draw_world_setup,
-                    draw_worldgen_overlay,
+                    crate::new_world_ui::draw_new_world_screen,
+                    crate::new_world_ui::draw_loading_overlay,
                     draw_pause_menu,
                     draw_era_banner,
                 ),
@@ -380,6 +383,7 @@ pub fn advance_worldgen_to_playing(
         Query<&Mesh3d, With<LocalTerrainReady>>,
         Option<Res<Assets<Mesh>>>,
     ),
+    loading_overlay: Option<Res<crate::new_world_ui::LoadingOverlayState>>,
     mut next_state: ResMut<NextState<AppState>>,
 ) {
     let Some(state) = state else {
@@ -463,7 +467,10 @@ pub fn advance_worldgen_to_playing(
         }
     };
 
-    if ready {
+    let stages_done = loading_overlay
+        .as_deref()
+        .is_none_or(|overlay| overlay.completed_stages);
+    if ready && stages_done {
         if let Some(bridge) = bridge.as_ref() {
             bridge.client.finish_world_load();
         }
@@ -958,6 +965,7 @@ fn banner_tile(ui: &mut egui::Ui, title: &str, body: &str, accent: egui::Color32
         });
 }
 
+#[allow(dead_code)]
 fn draw_world_setup(
     mut contexts: EguiContexts,
     state: Option<Res<State<AppState>>>,
@@ -1060,6 +1068,7 @@ fn draw_world_setup(
         });
 }
 
+#[allow(dead_code)]
 fn draw_worldgen_overlay(
     mut contexts: EguiContexts,
     state: Option<Res<State<AppState>>>,

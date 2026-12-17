@@ -363,10 +363,164 @@ impl StartingEra {
     }
 }
 
+/// Clean-room universe theme / palette / naming profile.
+///
+/// Keeps the general procedural worldgen engine underneath with zero copyrighted assets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum UniverseTheme {
+    /// Original emergent civilizations sandbox (default).
+    #[default]
+    TrueEmergence,
+    /// Earth-like history and OSM-ready real-world geography.
+    RealWorld,
+    /// Galactic frontier theme (MVP eras: Clone Wars 22-19 BBY & Rebellion 0-4 ABY;
+    /// Old Republic -> New Republic planned as future range).
+    StarWars,
+    /// City Age / Collapse orbital frontier theme.
+    Destiny,
+    /// Frontier wasteland and corporate-raider badlands theme.
+    Borderlands,
+    /// Desert imperium, spice-route guilds, and arid houses theme.
+    Dune,
+    /// High-density neo-metropolis and megacorp sprawl theme.
+    Cyberpunk,
+}
+
+impl UniverseTheme {
+    pub const ALL: [Self; 7] = [
+        Self::TrueEmergence,
+        Self::RealWorld,
+        Self::StarWars,
+        Self::Destiny,
+        Self::Borderlands,
+        Self::Dune,
+        Self::Cyberpunk,
+    ];
+
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::TrueEmergence => 0,
+            Self::RealWorld => 1,
+            Self::StarWars => 2,
+            Self::Destiny => 3,
+            Self::Borderlands => 4,
+            Self::Dune => 5,
+            Self::Cyberpunk => 6,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_index(index: usize) -> Self {
+        match index % 7 {
+            0 => Self::TrueEmergence,
+            1 => Self::RealWorld,
+            2 => Self::StarWars,
+            3 => Self::Destiny,
+            4 => Self::Borderlands,
+            5 => Self::Dune,
+            _ => Self::Cyberpunk,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TrueEmergence => "True Emergence",
+            Self::RealWorld => "Real World",
+            Self::StarWars => "Star Wars",
+            Self::Destiny => "Destiny",
+            Self::Borderlands => "Borderlands",
+            Self::Dune => "Dune / Desert Imperium",
+            Self::Cyberpunk => "Cyberpunk / Neo-Metropolis",
+        }
+    }
+
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::TrueEmergence => {
+                "Default emergent sandbox: organic civilizations, cultures, and tech evolution."
+            }
+            Self::RealWorld => {
+                "Earth-like naming and historical pacing; pairs naturally with Real Place (OSM)."
+            }
+            Self::StarWars => {
+                "Galactic frontier profile. MVP eras: Clone Wars (22-19 BBY) & Rebellion (0-4 ABY). Future range: Old Republic -> New Republic."
+            }
+            Self::Destiny => {
+                "City Age & Collapse frontier profile with bastion settlements and wild zones."
+            }
+            Self::Borderlands => {
+                "Frontier Wasteland profile with arid canyons, scrappy outposts, and vault-era factions."
+            }
+            Self::Dune => {
+                "Desert Imperium profile with arid dunes, water-scarce basins, and noble houses."
+            }
+            Self::Cyberpunk => {
+                "Neo-Metropolis profile with dense urban corridors and competing syndicates."
+            }
+        }
+    }
+
+    /// Inclusive `(min_year, max_year)` supported by this theme's Start Year slider.
+    #[must_use]
+    pub const fn year_range(self) -> (i32, i32) {
+        match self {
+            Self::TrueEmergence | Self::RealWorld => (-10_000, 2500),
+            Self::StarWars => (-22, 4),
+            Self::Destiny => (2014, 3000),
+            Self::Borderlands => (2800, 3200),
+            Self::Dune => (10_100, 10_500),
+            Self::Cyberpunk => (2020, 2099),
+        }
+    }
+
+    /// Default Start Year when switching to this theme.
+    #[must_use]
+    pub const fn default_year(self) -> i32 {
+        match self {
+            Self::TrueEmergence => -4000,
+            Self::RealWorld => 1900,
+            Self::StarWars => -22,
+            Self::Destiny => 2700,
+            Self::Borderlands => 2860,
+            Self::Dune => 10_191,
+            Self::Cyberpunk => 2077,
+        }
+    }
+
+    /// Format a year according to the theme's calendar convention.
+    #[must_use]
+    pub fn format_year(self, year: i32) -> String {
+        match self {
+            Self::TrueEmergence | Self::RealWorld => {
+                if year < 0 {
+                    format!("{} BCE", year.unsigned_abs())
+                } else {
+                    format!("{year} CE")
+                }
+            }
+            Self::StarWars => {
+                if year < 0 {
+                    format!("{} BBY", year.unsigned_abs())
+                } else {
+                    format!("{year} ABY")
+                }
+            }
+            Self::Destiny | Self::Cyberpunk => format!("{year} CE"),
+            Self::Borderlands => format!("{year} FY"),
+            Self::Dune => format!("{year} AG"),
+        }
+    }
+}
+
 /// Complete user-facing world generation specification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorldGenSpec {
     pub seed_base: u64,
+    pub universe_theme: UniverseTheme,
+    pub start_year: i32,
     pub world_style: WorldEngineStyle,
     pub climate: ClimatePreset,
     pub world_size: WorldSizePreset,
@@ -382,6 +536,8 @@ impl Default for WorldGenSpec {
     fn default() -> Self {
         Self {
             seed_base: 0xC1F1_5EED_D3AD_BEEF % BASE36_BASE_MOD,
+            universe_theme: UniverseTheme::TrueEmergence,
+            start_year: UniverseTheme::TrueEmergence.default_year(),
             world_style: WorldEngineStyle::RealisticContinents,
             climate: ClimatePreset::BalancedTemperate,
             world_size: WorldSizePreset::Medium,
@@ -524,6 +680,8 @@ pub fn compute_settings_tail(spec: &WorldGenSpec) -> u64 {
     feed(&mut h, &spec.civ_count.to_le_bytes());
     feed(&mut h, &[spec.starting_era.index() as u8]);
     feed(&mut h, &res_q.to_le_bytes());
+    feed(&mut h, &[spec.universe_theme.index() as u8]);
+    feed(&mut h, &spec.start_year.to_le_bytes());
     splitmix64(h) % BASE36_TAIL_MOD
 }
 

@@ -485,6 +485,9 @@ fn teleport_camera_from_minimap(
     let Ok(cursor) = panel.single() else {
         return;
     };
+    if !cursor.cursor_over() {
+        return;
+    }
     let Some(normalized) = cursor.normalized else {
         return;
     };

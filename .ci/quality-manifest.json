@@ -1,66 +1,82 @@
 {
     "version": "1",
     "repo": "Civis",
-    "git_sha": "3fc33fea6bca42d24219fa339df2e5a3fb61b9e1",
-    "content_hash": "addf77e34923b8fcba9369df7dbf3be8a3e6ddbe86f6869b673ef1fb6ea46677",
-    "created_at": "2026-10-29T04:49:17Z",
+    "git_sha": "1384d47eead8eb6dc51f3eb6c49b8c340e45b3ee",
+    "content_hash": "45896bddfdb24818b4657f908cca001dde5bf34d58b2fd2bd8c553b930392a14",
+    "created_at": "2026-12-17T02:48:17Z",
     "runner": {
-        "host": "unknown",
-        "rust": "rustc 1.97.1 (8bab26f4f 2026-07-14)"
+        "host": "KOOSHAPARI-DESK",
+        "rust": "rustc 1.100.0 (0ef1bc386 2026-11-09)"
     },
     "gates": {
-        "civis_3d_verify": {
-            "status": "pass",
-            "detail": ""
-        },
-        "bevy_egui_check": {
-            "status": "pass",
+        "unreal_preflight": {
+            "status": "fail",
             "detail": ""
         },
         "web_test": {
-            "status": "pass",
-            "detail": ""
+            "detail": "",
+            "status": "pass"
+        },
+        "rust_clippy": {
+            "detail": "exit 101",
+            "status": "fail"
+        },
+        "extra_cargo_machete": {
+            "detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)",
+            "status": "skip"
+        },
+        "extra_cargo_deny": {
+            "detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)",
+            "status": "skip"
+        },
+        "extra_cargo_audit": {
+            "detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)",
+            "status": "skip"
+        },
+        "extra_security_guard": {
+            "detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)",
+            "status": "skip"
+        },
+        "extra_cargo_semver": {
+            "detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)",
+            "status": "skip"
+        },
+        "godot_test": {
+            "detail": "",
+            "status": "pass"
         },
         "dashboard_typecheck": {
-            "status": "pass",
+            "detail": "",
+            "status": "pass"
+        },
+        "extra_fr_coverage": {
+            "detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)",
+            "status": "skip"
+        },
+        "extra_trufflehog": {
+            "detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)",
+            "status": "skip"
+        },
+        "unreal_build": {
+            "status": "fail",
             "detail": ""
         },
         "dashboard_build": {
-            "status": "pass",
-            "detail": ""
-        },
-        "extra_cargo_audit": {
-            "status": "skip",
-            "detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)"
-        },
-        "extra_cargo_deny": {
-            "status": "skip",
-            "detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)"
-        },
-        "extra_cargo_machete": {
-            "status": "skip",
-            "detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)"
-        },
-        "extra_cargo_semver": {
-            "status": "skip",
-            "detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)"
-        },
-        "extra_trufflehog": {
-            "status": "skip",
-            "detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)"
-        },
-        "extra_fr_coverage": {
-            "status": "skip",
-            "detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)"
+            "detail": "",
+            "status": "pass"
         },
         "extra_docs_check": {
-            "status": "skip",
-            "detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)"
+            "detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)",
+            "status": "skip"
         },
-        "extra_security_guard": {
-            "status": "skip",
-            "detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)"
+        "rust_fmt": {
+            "detail": "exit 1",
+            "status": "fail"
+        },
+        "rust_test": {
+            "detail": "exit 101",
+            "status": "fail"
         }
     },
-    "manifest_hash": "5205cbaed57fa07812cefc492baef06ca0441bc659f4b688b6a91e07c5b19f2f"
+    "manifest_hash": "699c5461968840f8c4dc0e488bdf889ea3e45aad58b360b8be5f6c01067b0e6f"
 }

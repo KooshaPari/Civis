@@ -27,11 +27,16 @@ pub struct CameraRig {
 
 impl Default for CameraRig {
     fn default() -> Self {
+        let centre_h = crate::terrain::terrain_height(
+            crate::terrain::WORLD_SIZE * 0.5,
+            crate::terrain::WORLD_SIZE * 0.5,
+        )
+        .max(crate::terrain::WATER_LEVEL);
         Self {
             // Map is centred on the origin (terrain/water span roughly
-            // -WORLD_SIZE/2..WORLD_SIZE/2), so frame the centre, not the old
-            // corner-based (128,30,128) target.
-            target: Vec3::new(0.0, 12.0, 0.0),
+            // -WORLD_SIZE/2..WORLD_SIZE/2); anchor target on the surface so
+            // the camera never starts underwater or underground.
+            target: Vec3::new(0.0, centre_h + 4.0, 0.0),
             yaw: -0.12,
             pitch: -0.72,
             distance: 170.0,
@@ -206,18 +211,32 @@ pub fn camera_input(
     }
 }
 
-pub fn update_camera(
-    mut query: Query<&mut Transform, (With<Camera3d>, Without<crate::minimap::MinimapCamera>)>,
-    rig: Res<CameraRig>,
-) {
+/// Compute the world-space `Transform` for `rig`, clamping the eye above the
+/// terrain/water surface so the camera is never underground or upside-down.
+#[must_use]
+pub fn camera_transform_for_rig(rig: &CameraRig) -> Transform {
     let dir = Vec3::new(
         rig.yaw.sin() * rig.pitch.cos(),
         rig.pitch.sin(),
         rig.yaw.cos() * rig.pitch.cos(),
     );
-    let eye = rig.target - dir * rig.distance + Vec3::Y * 28.0;
+    let mut eye = rig.target - dir * rig.distance + Vec3::Y * 28.0;
+    let half = crate::terrain::WORLD_SIZE * 0.5;
+    let ground_y = crate::terrain::terrain_surface_y(eye.x + half, eye.z + half)
+        .max(crate::terrain::WATER_LEVEL);
+    if eye.y < ground_y + 2.5 {
+        eye.y = ground_y + 2.5;
+    }
+    Transform::from_translation(eye).looking_at(rig.target, Vec3::Y)
+}
+
+pub fn update_camera(
+    mut query: Query<&mut Transform, (With<Camera3d>, Without<crate::minimap::MinimapCamera>)>,
+    rig: Res<CameraRig>,
+) {
+    let target_transform = camera_transform_for_rig(&rig);
     for mut transform in &mut query {
-        *transform = Transform::from_translation(eye).looking_at(rig.target, Vec3::Y);
+        *transform = target_transform;
     }
 }
 
@@ -355,6 +374,28 @@ mod tests {
         assert_eq!(
             rig.distance, 250.0,
             "distance must not change from a W press alone"
+        );
+    }
+
+    #[test]
+    fn default_camera_is_above_terrain_and_upright() {
+        let rig = CameraRig::default();
+        let transform = camera_transform_for_rig(&rig);
+        let half = crate::terrain::WORLD_SIZE * 0.5;
+        let terrain_h = crate::terrain::terrain_surface_y(
+            transform.translation.x + half,
+            transform.translation.z + half,
+        );
+        assert!(
+            transform.translation.y > terrain_h + 2.0,
+            "camera must start above terrain + 2.0m: eye.y={} terrain_h={}",
+            transform.translation.y,
+            terrain_h
+        );
+        assert!(
+            transform.local_y().y > 0.0,
+            "camera must be upright (local_y.y > 0.0), got {:?}",
+            transform.local_y()
         );
     }
 }

@@ -100,7 +100,109 @@ pub fn terrain_mesh() -> Mesh {
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
     mesh.insert_indices(Indices::U32(indices));
+    let _ = mesh.generate_tangents();
     mesh
+}
+
+/// Perfectly flat underside bedrock slab at `y = -4.0` with downward-facing
+/// (`-Y`) normals so the underside of the world is unmistakable.
+pub fn bedrock_underside_mesh() -> Mesh {
+    let half = WORLD_SIZE * 0.5;
+    let y = -4.0;
+    // Clockwise from +Y = counter-clockwise from -Y (visible from underneath).
+    let positions = vec![
+        [-half, y, -half],
+        [half, y, -half],
+        [half, y, half],
+        [-half, y, half],
+    ];
+    let normals = vec![[0.0, -1.0, 0.0]; 4];
+    let uvs = vec![[0.0, 0.0], [8.0, 0.0], [8.0, 8.0], [0.0, 8.0]];
+    let indices = vec![0u32, 1, 2, 0, 2, 3];
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_indices(Indices::U32(indices));
+    let _ = mesh.generate_tangents();
+    mesh
+}
+
+/// Procedural dark basalt bedrock material with glowing emissive lava veins.
+pub fn bedrock_underside_material(
+    images: &mut Assets<Image>,
+    materials: &mut Assets<StandardMaterial>,
+) -> Handle<StandardMaterial> {
+    use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+
+    const SIZE: usize = 128;
+    let mut albedo = vec![0u8; SIZE * SIZE * 4];
+    let mut emissive = vec![0u8; SIZE * SIZE * 4];
+
+    for py in 0..SIZE {
+        for px in 0..SIZE {
+            let u = px as f32 / SIZE as f32;
+            let v = py as f32 / SIZE as f32;
+            // Ridged lava crack pattern (tileable via sin/cos domain).
+            let a = (u * std::f32::consts::TAU).sin() * 1.7 + (v * std::f32::consts::TAU).cos() * 1.3;
+            let b = ((u + v) * std::f32::consts::TAU * 2.0).sin() * 0.8
+                + ((u - v) * std::f32::consts::TAU * 3.0).cos() * 0.5;
+            let ridge = 1.0 - (a * 0.5 + b * 0.5).abs().clamp(0.0, 1.0);
+            let vein = ridge.powf(7.0);
+            let grain = hash(px as f32 * 0.7, py as f32 * 0.9) * 0.08;
+
+            let i = (py * SIZE + px) * 4;
+            // Dark charcoal basalt with glowing orange-red veins.
+            let r = (0.05 + grain + vein * 0.90).clamp(0.0, 1.0);
+            let g = (0.05 + grain + vein * 0.25).clamp(0.0, 1.0);
+            let b_col = (0.06 + grain + vein * 0.04).clamp(0.0, 1.0);
+            albedo[i] = (r * 255.0) as u8;
+            albedo[i + 1] = (g * 255.0) as u8;
+            albedo[i + 2] = (b_col * 255.0) as u8;
+            albedo[i + 3] = 255;
+
+            emissive[i] = (vein * 255.0) as u8;
+            emissive[i + 1] = ((vein * vein) * 140.0) as u8;
+            emissive[i + 2] = ((vein * vein * vein) * 35.0) as u8;
+            emissive[i + 3] = 255;
+        }
+    }
+
+    let make_img = |data: Vec<u8>| {
+        let mut img = Image::new(
+            Extent3d {
+                width: SIZE as u32,
+                height: SIZE as u32,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            data,
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::default(),
+        );
+        img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+            address_mode_u: ImageAddressMode::Repeat,
+            address_mode_v: ImageAddressMode::Repeat,
+            ..default()
+        });
+        img
+    };
+
+    let albedo_h = images.add(make_img(albedo));
+    let emissive_h = images.add(make_img(emissive));
+    materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        base_color_texture: Some(albedo_h),
+        emissive: LinearRgba::rgb(6.0, 1.6, 0.25),
+        emissive_texture: Some(emissive_h),
+        perceptual_roughness: 0.92,
+        metallic: 0.05,
+        ..default()
+    })
 }
 
 /// Sample procedural terrain surface height at mesh-space XZ (0..[`WORLD_SIZE`]).

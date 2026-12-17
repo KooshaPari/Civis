@@ -104,6 +104,7 @@ pub mod map2d;
 pub mod material_brush_ui;
 #[cfg(feature = "pbr-textures")]
 pub mod materials;
+pub mod pbr_materials;
 #[cfg(all(feature = "bevy", feature = "egui"))]
 pub mod menus;
 #[cfg(feature = "bevy")]

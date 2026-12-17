@@ -1360,7 +1360,7 @@ fn compute_flow_accumulation(heights: &[f32], grid: usize) -> Vec<f32> {
                 let nx = (x as isize + dx) as usize;
                 let nz = (z as isize + dz) as usize;
                 let ni = nz * grid + nx;
-                let dist = if dx != 0 && dz != 0 { 1.414_213_5 } else { 1.0 };
+                let dist = if dx != 0 && dz != 0 { std::f32::consts::SQRT_2 } else { 1.0 };
                 let slope = (here - heights[ni]) / dist;
                 if slope > best_slope {
                     best_slope = slope;
@@ -1394,6 +1394,8 @@ fn carve_rivers_grid(
     count
 }
 
+// Private worldgen stage: inputs are independent scalar knobs from one call site; a params struct adds no clarity.
+#[allow(clippy::too_many_arguments)]
 fn classify_climate_and_biomes(
     heights: &[f32],
     flow: &[f32],

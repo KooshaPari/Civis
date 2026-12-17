@@ -208,12 +208,6 @@ fn apply_camera_input(
         if bindings.move_left || (!shift_held && keys.pressed(KeyCode::ArrowLeft)) {
             move_dir -= right_flat;
         }
-        if bindings.raise {
-            move_dir += Vec3::Y;
-        }
-        if bindings.lower {
-            move_dir -= Vec3::Y;
-        }
         if move_dir.length_squared() > 0.0 {
             rig.target += move_dir.normalize() * PAN_SPEED * dt;
         }
@@ -225,12 +219,20 @@ fn apply_camera_input(
             rig.yaw -= YAW_SPEED * dt;
         }
 
-        // PageUp / Shift+Up tilts shallower toward the horizon;
-        // PageDown / Shift+Down tilts steeper toward top-down.
-        if keys.pressed(KeyCode::PageUp) || (shift_held && keys.pressed(KeyCode::ArrowUp)) {
+        // R / F, T / G, PageUp / PageDown, Shift+Up / Shift+Down:
+        // tilt shallower toward the horizon (pitch up) or steeper toward top-down (pitch down).
+        if bindings.raise
+            || keys.pressed(KeyCode::KeyT)
+            || keys.pressed(KeyCode::PageUp)
+            || (shift_held && keys.pressed(KeyCode::ArrowUp))
+        {
             rig.pitch = (rig.pitch + PITCH_SPEED * dt).clamp(MIN_PITCH, MAX_PITCH);
         }
-        if keys.pressed(KeyCode::PageDown) || (shift_held && keys.pressed(KeyCode::ArrowDown)) {
+        if bindings.lower
+            || keys.pressed(KeyCode::KeyG)
+            || keys.pressed(KeyCode::PageDown)
+            || (shift_held && keys.pressed(KeyCode::ArrowDown))
+        {
             rig.pitch = (rig.pitch - PITCH_SPEED * dt).clamp(MIN_PITCH, MAX_PITCH);
         }
 
@@ -648,19 +650,51 @@ mod tests {
                 < 1e-4
         );
 
-        let mut app = camera_input_app();
-        app.world_mut()
-            .resource_mut::<Time>()
-            .advance_by(Duration::from_secs_f32(dt));
-        {
-            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-            keys.press(KeyCode::KeyR);
+        // R / T tilt pitch up (shallower toward horizon) without changing target.y.
+        for key in [KeyCode::KeyR, KeyCode::KeyT] {
+            let mut app = camera_input_app();
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_secs_f32(dt));
+            {
+                let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+                keys.press(key);
+            }
+            app.update();
+            let rig = *app.world().resource::<CameraRig>();
+            assert!(
+                (rig.pitch - (base.pitch + PITCH_SPEED * dt).clamp(MIN_PITCH, MAX_PITCH)).abs()
+                    < 1e-4,
+                "{key:?} must tilt pitch up"
+            );
+            assert!(
+                (rig.target.y - base.target.y).abs() < 1e-5,
+                "{key:?} must not alter target.y"
+            );
         }
-        app.update();
-        assert!(
-            (app.world().resource::<CameraRig>().target.y - (base.target.y + PAN_SPEED * dt)).abs()
-                < 1e-3
-        );
+
+        // F / G tilt pitch down (steeper toward top-down) without changing target.y.
+        for key in [KeyCode::KeyF, KeyCode::KeyG] {
+            let mut app = camera_input_app();
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_secs_f32(dt));
+            {
+                let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+                keys.press(key);
+            }
+            app.update();
+            let rig = *app.world().resource::<CameraRig>();
+            assert!(
+                (rig.pitch - (base.pitch - PITCH_SPEED * dt).clamp(MIN_PITCH, MAX_PITCH)).abs()
+                    < 1e-4,
+                "{key:?} must tilt pitch down"
+            );
+            assert!(
+                (rig.target.y - base.target.y).abs() < 1e-5,
+                "{key:?} must not alter target.y"
+            );
+        }
     }
 
     /// Zoom keys and wheel clamp to the orbit distance limits.

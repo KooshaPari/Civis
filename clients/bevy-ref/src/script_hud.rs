@@ -33,7 +33,7 @@ impl Plugin for ScriptHudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ScriptHudOpen>()
             .add_systems(Update, toggle_script_hud)
-            .add_systems(EguiPrimaryContextPass, draw_script_hud);
+            .add_systems(EguiPrimaryContextPass, draw_script_hud.run_if(in_state(crate::menus::AppState::Playing)));
     }
 }
 

@@ -169,7 +169,7 @@ impl Plugin for EventFeedPlugin {
             .add_systems(Update, age_events)
             .add_systems(
                 EguiPrimaryContextPass,
-                draw_event_feed.run_if(crate::menus::in_playing),
+                draw_event_feed.run_if(in_state(crate::menus::AppState::Playing)),
             );
     }
 }

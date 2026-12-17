@@ -315,3 +315,240 @@ mod tests {
         assert_eq!(MaterialType::Vegetation.metallic(), 0.0);
     }
 }
+
+
+/// Procedural tileable PBR + POM surface presets (albedo, tangent-space normal,
+/// metallic-roughness, and height/depth map for `ParallaxMappingMethod::Relief`).
+#[cfg(feature = "bevy")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProceduralSurfaceKind {
+    Terrain,
+    Rock,
+    Bark,
+    Stone,
+}
+
+#[cfg(feature = "bevy")]
+fn tileable_hash(ix: i32, iy: i32, period: i32, seed: u32) -> f32 {
+    let x = ix.rem_euclid(period) as u32;
+    let y = iy.rem_euclid(period) as u32;
+    let mut h = x.wrapping_mul(374_761_393)
+        ^ y.wrapping_mul(668_265_263)
+        ^ seed.wrapping_mul(2_246_822_519);
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    ((h ^ (h >> 16)) & 0x00FF_FFFF) as f32 / 16_777_215.0
+}
+
+#[cfg(feature = "bevy")]
+fn tileable_value_noise(u: f32, v: f32, freq: i32, seed: u32) -> f32 {
+    let x = u * freq as f32;
+    let y = v * freq as f32;
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let fx = x - ix as f32;
+    let fy = y - iy as f32;
+    let sx = fx * fx * (3.0 - 2.0 * fx);
+    let sy = fy * fy * (3.0 - 2.0 * fy);
+    let n00 = tileable_hash(ix, iy, freq, seed);
+    let n10 = tileable_hash(ix + 1, iy, freq, seed);
+    let n01 = tileable_hash(ix, iy + 1, freq, seed);
+    let n11 = tileable_hash(ix + 1, iy + 1, freq, seed);
+    let nx0 = n00 + (n10 - n00) * sx;
+    let nx1 = n01 + (n11 - n01) * sx;
+    nx0 + (nx1 - nx0) * sy
+}
+
+#[cfg(feature = "bevy")]
+fn tileable_fbm(u: f32, v: f32, base_freq: i32, seed: u32) -> f32 {
+    let mut sum = 0.0;
+    let mut amp = 0.5;
+    let mut freq = base_freq;
+    let mut norm = 0.0;
+    for oct in 0..4 {
+        sum += amp * tileable_value_noise(u, v, freq, seed + oct * 97);
+        norm += amp;
+        amp *= 0.5;
+        freq *= 2;
+    }
+    sum / norm
+}
+
+/// Build a tileable procedural PBR + POM `StandardMaterial` with albedo,
+/// tangent-space normal map, metallic-roughness map, and `depth_map` using
+/// `ParallaxMappingMethod::Relief { max_steps: 8 }`.
+#[cfg(feature = "bevy")]
+pub fn procedural_pom_material(
+    images: &mut bevy::prelude::Assets<bevy::prelude::Image>,
+    materials: &mut bevy::prelude::Assets<bevy::prelude::StandardMaterial>,
+    kind: ProceduralSurfaceKind,
+) -> bevy::prelude::Handle<bevy::prelude::StandardMaterial> {
+    use bevy::asset::RenderAssetUsages;
+    use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
+    use bevy::pbr::ParallaxMappingMethod;
+    use bevy::prelude::*;
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+
+    const SIZE: usize = 128;
+    let mut heights = vec![0.0f32; SIZE * SIZE];
+
+    let seed = match kind {
+        ProceduralSurfaceKind::Terrain => 101,
+        ProceduralSurfaceKind::Rock => 202,
+        ProceduralSurfaceKind::Bark => 303,
+        ProceduralSurfaceKind::Stone => 404,
+    };
+
+    for py in 0..SIZE {
+        for px in 0..SIZE {
+            let u = px as f32 / SIZE as f32;
+            let v = py as f32 / SIZE as f32;
+            let h = match kind {
+                ProceduralSurfaceKind::Terrain => {
+                    let f = tileable_fbm(u, v, 6, seed);
+                    let detail = tileable_fbm(u, v, 18, seed + 17);
+                    (f * 0.65 + detail * 0.35).clamp(0.0, 1.0)
+                }
+                ProceduralSurfaceKind::Rock => {
+                    let ridge = 1.0 - (tileable_fbm(u, v, 5, seed) * 2.0 - 1.0).abs();
+                    let cracks = tileable_fbm(u, v, 14, seed + 31);
+                    (ridge * 0.7 + cracks * 0.3).clamp(0.0, 1.0)
+                }
+                ProceduralSurfaceKind::Bark => {
+                    // Anisotropic vertical bark furrows
+                    let warp = tileable_fbm(u, v, 4, seed) * 0.08;
+                    let furrows =
+                        ((u + warp) * std::f32::consts::TAU * 8.0).sin() * 0.5 + 0.5;
+                    let grain = tileable_fbm(u * 2.0, v * 0.5, 8, seed + 53);
+                    (furrows * 0.65 + grain * 0.35).clamp(0.0, 1.0)
+                }
+                ProceduralSurfaceKind::Stone => {
+                    let base = tileable_fbm(u, v, 8, seed);
+                    let micro = tileable_fbm(u, v, 24, seed + 71);
+                    (base * 0.6 + micro * 0.4).clamp(0.0, 1.0)
+                }
+            };
+            heights[py * SIZE + px] = h;
+        }
+    }
+
+    let mut albedo = vec![0u8; SIZE * SIZE * 4];
+    let mut normal = vec![0u8; SIZE * SIZE * 4];
+    let mut orm = vec![0u8; SIZE * SIZE * 4];
+    let mut depth = vec![0u8; SIZE * SIZE * 4];
+
+    let normal_strength = match kind {
+        ProceduralSurfaceKind::Terrain => 2.4,
+        ProceduralSurfaceKind::Rock => 3.5,
+        ProceduralSurfaceKind::Bark => 4.0,
+        ProceduralSurfaceKind::Stone => 2.8,
+    };
+
+    for py in 0..SIZE {
+        for px in 0..SIZE {
+            let h = heights[py * SIZE + px];
+            let hl = heights[py * SIZE + ((px + SIZE - 1) % SIZE)];
+            let hr = heights[py * SIZE + ((px + 1) % SIZE)];
+            let hu = heights[((py + SIZE - 1) % SIZE) * SIZE + px];
+            let hd = heights[((py + 1) % SIZE) * SIZE + px];
+
+            let dx = (hl - hr) * normal_strength;
+            let dy = (hu - hd) * normal_strength;
+            let n = Vec3::new(dx, dy, 1.0).normalize();
+
+            let i = (py * SIZE + px) * 4;
+            // Albedo: subtle micro-contrast (Terrain stays near-white so vertex biome colors shine)
+            let (r, g, b) = match kind {
+                ProceduralSurfaceKind::Terrain => {
+                    let shade = 0.84 + h * 0.24;
+                    (shade, shade, shade)
+                }
+                ProceduralSurfaceKind::Rock => {
+                    let shade = 0.36 + h * 0.28;
+                    (shade * 1.02, shade, shade * 0.96)
+                }
+                ProceduralSurfaceKind::Bark => {
+                    let shade = 0.20 + h * 0.24;
+                    (shade * 1.15, shade * 0.78, shade * 0.46)
+                }
+                ProceduralSurfaceKind::Stone => {
+                    let shade = 0.44 + h * 0.24;
+                    (shade, shade, shade * 1.03)
+                }
+            };
+            albedo[i] = (r.clamp(0.0, 1.0) * 255.0) as u8;
+            albedo[i + 1] = (g.clamp(0.0, 1.0) * 255.0) as u8;
+            albedo[i + 2] = (b.clamp(0.0, 1.0) * 255.0) as u8;
+            albedo[i + 3] = 255;
+
+            normal[i] = ((n.x * 0.5 + 0.5) * 255.0) as u8;
+            normal[i + 1] = ((n.y * 0.5 + 0.5) * 255.0) as u8;
+            normal[i + 2] = ((n.z * 0.5 + 0.5) * 255.0) as u8;
+            normal[i + 3] = 255;
+
+            // Metallic-roughness: R=unused/AO, G=roughness, B=metallic
+            let rough = match kind {
+                ProceduralSurfaceKind::Terrain => (0.94 - h * 0.16).clamp(0.55, 0.96),
+                ProceduralSurfaceKind::Rock => (0.92 - h * 0.22).clamp(0.50, 0.96),
+                ProceduralSurfaceKind::Bark => (0.95 - h * 0.12).clamp(0.70, 0.98),
+                ProceduralSurfaceKind::Stone => (0.86 - h * 0.20).clamp(0.48, 0.92),
+            };
+            orm[i] = ((0.65 + h * 0.35) * 255.0) as u8;
+            orm[i + 1] = (rough * 255.0) as u8;
+            orm[i + 2] = 0;
+            orm[i + 3] = 255;
+
+            // Depth map: 0 = surface peak, 255 = deepest cavity (Bevy POM convention)
+            let d = ((1.0 - h) * 255.0) as u8;
+            depth[i] = d;
+            depth[i + 1] = d;
+            depth[i + 2] = d;
+            depth[i + 3] = 255;
+        }
+    }
+
+    let make_tex = |data: Vec<u8>, format: TextureFormat| {
+        let mut img = Image::new(
+            Extent3d {
+                width: SIZE as u32,
+                height: SIZE as u32,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            data,
+            format,
+            RenderAssetUsages::default(),
+        );
+        img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+            address_mode_u: ImageAddressMode::Repeat,
+            address_mode_v: ImageAddressMode::Repeat,
+            ..default()
+        });
+        img
+    };
+
+    let albedo_h = images.add(make_tex(albedo, TextureFormat::Rgba8UnormSrgb));
+    let normal_h = images.add(make_tex(normal, TextureFormat::Rgba8Unorm));
+    let orm_h = images.add(make_tex(orm, TextureFormat::Rgba8Unorm));
+    let depth_h = images.add(make_tex(depth, TextureFormat::Rgba8Unorm));
+
+    let (parallax_depth_scale, reflectance) = match kind {
+        ProceduralSurfaceKind::Terrain => (0.035, 0.38),
+        ProceduralSurfaceKind::Rock => (0.055, 0.45),
+        ProceduralSurfaceKind::Bark => (0.06, 0.32),
+        ProceduralSurfaceKind::Stone => (0.045, 0.48),
+    };
+
+    materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        base_color_texture: Some(albedo_h),
+        normal_map_texture: Some(normal_h),
+        metallic_roughness_texture: Some(orm_h),
+        depth_map: Some(depth_h),
+        parallax_depth_scale,
+        parallax_mapping_method: ParallaxMappingMethod::Relief { max_steps: 8 },
+        perceptual_roughness: 1.0,
+        metallic: 0.0,
+        reflectance,
+        ..default()
+    })
+}

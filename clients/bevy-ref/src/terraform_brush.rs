@@ -372,7 +372,7 @@ impl Plugin for TerraformBrushPlugin {
         #[cfg(feature = "egui")]
         app.add_systems(
             bevy_egui::EguiPrimaryContextPass,
-            draw_brush_panel.run_if(crate::menus::in_game),
+            draw_brush_panel.run_if(in_state(crate::menus::AppState::Playing)),
         );
     }
 }

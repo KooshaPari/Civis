@@ -1292,7 +1292,7 @@ mod tests {
         let unique: std::collections::HashSet<_> = codes.iter().collect();
         assert_eq!(unique.len(), 3, "each state needs a distinct HUD code");
 
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = crossbeam_channel::unbounded::<WsConnectionState>();
         publish_state(&tx, WsConnectionState::Reconnecting);
         assert_eq!(
             rx.try_recv().expect("transition published to HUD channel"),

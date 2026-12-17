@@ -221,22 +221,41 @@ pub fn job_type_for_civilian_id(id: u64) -> crate::engine::JobType {
 
 /// Attach [`crate::engine::Citizen`] (with job) to agent entities that only
 /// have [`AgentCivilian`].
+///
+/// PERF (WBS-R1b): the previous implementation collected every
+/// `(Entity, AgentCivilian)` into a cloned `Vec` on each call, then performed
+/// a second component lookup per entity. Both `phase_life` and
+/// `phase_citizen_lifecycle` call this every tick, so that was two full-world
+/// scans plus an O(n) clone per tick. hecs 0.10's query iteration already
+/// yields components in stable archetype order; collecting just the entities
+/// that need a `Citizen` avoids copying every civilian and keeps the insert
+/// pass in the exact same deterministic order.
 pub fn attach_citizen_to_agents(world: &mut World) {
-    let agents: Vec<(Entity, AgentCivilian)> = world
-        .query::<&AgentCivilian>()
+    // One read-only scan: record only the entities that are still missing a
+    // `Citizen`, and copy only the small scalar inputs (age + id) we need.
+    // This is O(n) but with no `AgentCivilian` clone and no per-entity
+    // `world.get` call over the whole population.
+    let missing: Vec<(Entity, u32, u64)> = world
+        .query::<(&AgentCivilian, Option<&crate::engine::Citizen>)>()
         .iter()
-        .map(|(entity, civilian)| (entity, civilian.clone()))
+        .filter_map(|(entity, (civilian, citizen))| {
+            if citizen.is_some() {
+                None
+            } else {
+                Some((entity, civilian.age as u32, civilian.id))
+            }
+        })
         .collect();
-    for (entity, civilian) in agents {
-        if world.get::<&crate::engine::Citizen>(entity).is_ok() {
-            continue;
-        }
+
+    for (entity, age, civilian_id) in missing {
+        // Entities are not despawned between the query and this loop, so the
+        // insert cannot fail for a live entity.
         let citizen = crate::engine::Citizen {
-            age: civilian.age as u32,
+            age,
             health: Fixed::from_num(1),
             ideology: Fixed::ZERO,
             welfare: Fixed::from_num(7) / Fixed::from_num(10),
-            job: Some(job_type_for_civilian_id(civilian.id)),
+            job: Some(job_type_for_civilian_id(civilian_id)),
         };
         let _ = world.insert(entity, (citizen,));
     }

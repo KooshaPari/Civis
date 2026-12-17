@@ -13,8 +13,8 @@ Build: `CARGO_TARGET_DIR=E:\civis-target-nw`.
 
 - Existing `civ-voxel` tests (332) passed on the partial state. The new `HeightFieldGen` terrain keeps the streaming tests (determinism, region regen, solid and air) green.
 - Validity issues found and fixed:
-  - Progress was reported as `n/6` but only four stages were ever emitted. Labels and total now say `n/4`.
-  - `find_best_spawn_focus` returned the map centre when no cell passed the lowland filter, which could land in the sea. It now falls back to the highest cell.
+    - Progress was reported as `n/6` but only four stages were ever emitted. Labels and total now say `n/4`.
+    - `find_best_spawn_focus` returned the map centre when no cell passed the lowland filter, which could land in the sea. It now falls back to the highest cell.
 - Not changed: the seed hash and tail mix are deterministic, but the tail hashes raw `sea_level` and `erosion` while generation clamps them. Two specs that differ only outside the clamp range get different tails but identical terrain. Left as is; flag for the UI.
 
 ## Tests added (terrain_gen.rs, 9 new, all pass)

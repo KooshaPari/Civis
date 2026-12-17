@@ -473,7 +473,6 @@ fn rebuild_sandbox_world(
     spawn_decorations_for_active_field(&mut commands, &mut meshes, &mut images, &mut materials);
 }
 
-#[cfg(feature = "pbr-textures")]
 fn spawn_sandbox_water(
     commands: &mut Commands,
     meshes: &mut ResMut<Assets<Mesh>>,

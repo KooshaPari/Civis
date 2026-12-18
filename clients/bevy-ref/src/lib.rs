@@ -1885,9 +1885,9 @@ mod tests {
     fn presentation_ambient_is_on_bevy_ambient_scale() {
         // Regression: ambient was 0.14..0.45, ~200x below Bevy 0.18's
         // GlobalAmbientLight default (80.0), leaving the world black.
-        assert!(PRESENTATION_NIGHT_AMBIENT_BRIGHTNESS >= 1.0);
-        assert!(PRESENTATION_DAY_AMBIENT_BRIGHTNESS >= BEVY_DEFAULT_AMBIENT_BRIGHTNESS - 1e-6);
-        assert!(PRESENTATION_NIGHT_AMBIENT_BRIGHTNESS < PRESENTATION_DAY_AMBIENT_BRIGHTNESS);
+        const { assert!(PRESENTATION_NIGHT_AMBIENT_BRIGHTNESS >= 1.0) };
+        const { assert!(PRESENTATION_DAY_AMBIENT_BRIGHTNESS >= BEVY_DEFAULT_AMBIENT_BRIGHTNESS - 1e-6) };
+        const { assert!(PRESENTATION_NIGHT_AMBIENT_BRIGHTNESS < PRESENTATION_DAY_AMBIENT_BRIGHTNESS) };
         assert!(PRESENTATION_NIGHT_AMBIENT_BRIGHTNESS.is_finite());
     }
 

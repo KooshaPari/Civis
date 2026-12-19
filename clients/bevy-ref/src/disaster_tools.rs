@@ -112,14 +112,14 @@ impl Plugin for DisasterToolsPlugin {
         #[cfg(all(feature = "voxel", not(feature = "egui")))]
         app.add_systems(Update, apply_disaster_requests);
 
-        // Standalone (non-voxel) terrain field applier.
+        // Standalone (non-voxel) fallback: mutate active heightfield and update surface mesh.
         #[cfg(all(not(feature = "voxel"), feature = "egui"))]
         app.add_systems(
             Update,
-            apply_disaster_requests_to_active_field.after(emit_disaster_clicks),
+            apply_disaster_requests_to_surface_mesh.after(emit_disaster_clicks),
         );
         #[cfg(all(not(feature = "voxel"), not(feature = "egui")))]
-        app.add_systems(Update, apply_disaster_requests_to_active_field);
+        app.add_systems(Update, apply_disaster_requests_to_surface_mesh);
     }
 }
 
@@ -167,6 +167,31 @@ fn emit_disaster_clicks(
     info!("[disaster] {:?} requested at {:?}", kind, center);
 }
 
+/// Standalone (non-voxel) disaster applier: mutates active terrain field and
+/// updates the Surface mesh so god-tool effects are visible.
+#[cfg(not(feature = "voxel"))]
+fn apply_disaster_requests_to_surface_mesh(
+    mut requests: MessageReader<DisasterRequest>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut surface: Query<(&mut Mesh3d, &crate::terrain::SandboxTerrain)>,
+) {
+    let stamps: Vec<DisasterRequest> = requests.read().copied().collect();
+    if stamps.is_empty() {
+        return;
+    }
+    let new_mesh = crate::terrain::mutate_active_field_and_remesh(|field| {
+        for req in &stamps {
+            apply_disaster_to_field(field, *req);
+        }
+    });
+    let handle = meshes.add(new_mesh);
+    for (mut mesh, kind) in &mut surface {
+        if kind.0 == crate::terrain::SandboxTerrainKind::Surface {
+            mesh.0 = handle.clone();
+        }
+    }
+}
+
 /// Drain [`DisasterRequest`]s and mutate the live voxel grid, logging the
 /// measured voxel-cell delta for each strike.
 #[cfg(feature = "voxel")]
@@ -188,30 +213,6 @@ fn apply_disaster_requests(
             crate::audio::play_sfx(&mut sfx, crate::audio::SfxKind::Disaster);
         }
     }
-}
-
-/// Standalone (non-voxel) disaster applier: mutates the active terrain field
-/// height/biomes for visible god-tool effects and marks the mesh dirty.
-#[cfg(not(feature = "voxel"))]
-fn apply_disaster_requests_to_active_field(
-    mut requests: MessageReader<DisasterRequest>,
-    mut dirty: ResMut<crate::terrain::TerrainMeshDirty>,
-) {
-    let mut any = false;
-    let mut stamps: Vec<DisasterRequest> = Vec::new();
-    for req in requests.read() {
-        stamps.push(*req);
-        any = true;
-    }
-    if !any {
-        return;
-    }
-    crate::terrain::mutate_active_field_and_remesh(|field| {
-        for req in &stamps {
-            apply_disaster_to_field(field, *req);
-        }
-    });
-    dirty.0 = true;
 }
 
 #[cfg(not(feature = "voxel"))]
@@ -248,46 +249,36 @@ fn apply_disaster_to_field(field: &mut crate::terrain::TerrainFieldData, req: Di
                     }
                 }
                 DisasterKind::Flood => {
-                    let target = field.water_level + 1.0;
-                    if h < target {
-                        field.set_height(x, z, h + (target - h) * (0.35 * t));
+                    let target = field.water_level;
+                    let delta = (target - h) * (0.45 * t);
+                    field.set_height(x, z, h + delta);
+                    if t > 0.4 {
+                        field.set_biome(x, z, 1); // wet/mud tint
                     }
                 }
                 DisasterKind::Quake => {
-                    let delta = (t * 10.0) * ((x as f32 * 0.7 + z as f32 * 1.3).sin());
+                    let delta = (t * 10.0) * ((x as f32 * 0.7 + z as f32 * 1.3).sin()) - (t * 3.0);
                     field.set_height(x, z, h + delta);
                 }
                 DisasterKind::Storm => {
-                    // mild erosion smoothing
-                    let mut sum = 0.0;
-                    let mut count = 0.0;
-                    for oz in -1i32..=1 {
-                        for ox in -1i32..=1 {
-                            let nx = x as i32 + ox;
-                            let nz = z as i32 + oz;
-                            if nx >= 0
-                                && nz >= 0
-                                && nx < field.grid as i32
-                                && nz < field.grid as i32
-                            {
-                                sum += field.height_at(nx as usize, nz as usize);
-                                count += 1.0;
-                            }
-                        }
-                    }
-                    if count > 0.0 {
-                        let avg = sum / count;
-                        field.set_height(x, z, h + (avg - h) * (0.12 * t));
+                    // scour/blight terrain
+                    field.add_height(x, z, -0.35 * t);
+                    if t > 0.25 {
+                        field.set_biome(x, z, 2); // blighted/dry biome
                     }
                 }
                 DisasterKind::Wildfire => {
                     // scorch biome to dry/dirt id 2 near center
-                    if t > 0.3 {
+                    if t > 0.2 {
                         field.set_biome(x, z, 2);
                     }
+                    field.add_height(x, z, -0.1 * t);
                 }
                 DisasterKind::Plague => {
-                    // no terrain change; population-only in server mode
+                    // blight biome tint (no major terrain carve)
+                    if t > 0.2 {
+                        field.set_biome(x, z, 3); // blighted/sickly biome tint
+                    }
                 }
             }
         }

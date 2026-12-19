@@ -885,10 +885,12 @@ fn handle_spawn_tool_clicks(
     active: Res<ActiveTool>,
     mut building_kind: ResMut<BuildingSpawnKind>,
     marker: Res<CursorMarker>,
-    mut spawn_civilian: MessageWriter<SpawnCivilianRequest>,
-    mut spawn_building: MessageWriter<SpawnBuildingRequest>,
-    mut select_entity: MessageWriter<SelectEntityRequest>,
-    mut destroy_entity: MessageWriter<DestroyEntityRequest>,
+    mut tool_writers: (
+        MessageWriter<SpawnCivilianRequest>,
+        MessageWriter<SpawnBuildingRequest>,
+        MessageWriter<SelectEntityRequest>,
+        MessageWriter<DestroyEntityRequest>,
+    ),
     bridge: Option<Res<ServerBridge>>,
     live: Option<Res<LiveBridge>>,
     mut pending: PendingToolRequests,
@@ -898,6 +900,8 @@ fn handle_spawn_tool_clicks(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
+    let (mut spawn_civilian, mut spawn_building, mut select_entity, mut destroy_entity) =
+        tool_writers;
     for event in mouse_wheel.read() {
         if active.tool != SpawnTool::SpawnBuilding {
             continue;
@@ -1075,12 +1079,15 @@ fn handle_spawn_tool_clicks(
                     }),
                 );
             } else if bridge.is_none() && live.is_none() {
+                let half = WORLD_SIZE * 0.5;
+                let mut start = position;
+                start.y = terrain_height(start.x + half, start.z + half);
                 spawn_standalone_road_segment(
                     &mut commands,
                     &mut meshes,
                     &mut materials,
                     active.tool,
-                    position,
+                    start,
                 );
             }
         }
@@ -1098,7 +1105,10 @@ fn handle_spawn_tool_clicks(
                     }),
                 );
             } else if bridge.is_none() && live.is_none() {
-                spawn_standalone_vehicle(&mut commands, &mut meshes, &mut materials, position);
+                let half = WORLD_SIZE * 0.5;
+                let mut seated = position;
+                seated.y = terrain_height(seated.x + half, seated.z + half);
+                spawn_standalone_vehicle(&mut commands, &mut meshes, &mut materials, seated);
             }
         }
     }

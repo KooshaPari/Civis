@@ -381,12 +381,11 @@ impl Plugin for TerraformBrushPlugin {
         #[cfg(feature = "voxel")]
         app.add_systems(Update, apply_terraform_edits.after(emit_terraform_edits));
 
-        // Standalone (non-voxel) terrain field applier. Mutates the active
-        // terrain heightfield/biomes and marks the sandbox mesh dirty.
+        // Standalone/non-voxel fallback: mutate active heightfield and update surface mesh.
         #[cfg(not(feature = "voxel"))]
         app.add_systems(
             Update,
-            apply_terraform_edits_to_active_field.after(emit_terraform_edits),
+            apply_terraform_edits_to_surface_mesh.after(emit_terraform_edits),
         );
 
         #[cfg(feature = "egui")]
@@ -394,6 +393,30 @@ impl Plugin for TerraformBrushPlugin {
             bevy_egui::EguiPrimaryContextPass,
             draw_brush_panel.run_if(in_state(crate::menus::AppState::Playing)),
         );
+    }
+}
+
+/// Standalone/non-voxel terraform applier: mutate active heightfield and update surface mesh.
+#[cfg(not(feature = "voxel"))]
+fn apply_terraform_edits_to_surface_mesh(
+    mut edits: MessageReader<TerraformEditRequest>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut surface: Query<(&mut Mesh3d, &crate::terrain::SandboxTerrain)>,
+) {
+    let stamps: Vec<TerraformEditRequest> = edits.read().copied().collect();
+    if stamps.is_empty() {
+        return;
+    }
+    let new_mesh = crate::terrain::mutate_active_field_and_remesh(|data| {
+        for req in &stamps {
+            apply_terraform_stamp_to_field(data, req);
+        }
+    });
+    let handle = meshes.add(new_mesh);
+    for (mut mesh, kind) in &mut surface {
+        if kind.0 == crate::terrain::SandboxTerrainKind::Surface {
+            mesh.0 = handle.clone();
+        }
     }
 }
 
@@ -416,30 +439,6 @@ fn apply_terraform_edits(
     for req in edits.read() {
         apply_one_terraform_edit(&mut sim.grid, req, solid);
     }
-}
-
-/// Standalone (non-voxel) applier: mutate the active terrain field and mark
-/// the sandbox terrain mesh dirty so the refresh system rebuilds it.
-#[cfg(not(feature = "voxel"))]
-fn apply_terraform_edits_to_active_field(
-    mut edits: MessageReader<TerraformEditRequest>,
-    mut dirty: ResMut<crate::terrain::TerrainMeshDirty>,
-) {
-    let mut any = false;
-    let mut stamps: Vec<TerraformEditRequest> = Vec::new();
-    for req in edits.read() {
-        stamps.push(*req);
-        any = true;
-    }
-    if !any {
-        return;
-    }
-    crate::terrain::mutate_active_field_and_remesh(|field| {
-        for req in &stamps {
-            apply_terraform_stamp_to_field(field, req);
-        }
-    });
-    dirty.0 = true;
 }
 
 #[cfg(not(feature = "voxel"))]

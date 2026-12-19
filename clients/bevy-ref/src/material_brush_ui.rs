@@ -45,7 +45,6 @@ use civ_voxel::material::{MaterialDef, MaterialRegistry, Phase, WATER};
 use civ_voxel::MaterialId;
 
 use crate::live_stream::ServerBridge;
-#[cfg(feature = "voxel")]
 use crate::spawn_tools::select_action_binding;
 use crate::ui_theme;
 
@@ -870,8 +869,8 @@ fn voxel_dither(x: i64, y: i64, z: i64, salt: u64) -> f32 {
     (h >> 40) as f32 / (1u64 << 24) as f32
 }
 
-/// Standalone (non-voxel) material paint: stamp selected material as a biome
-/// on the active terrain field and mark terrain mesh dirty.
+/// Standalone (non-voxel) material paint: stamp selected material as biome/height
+/// on the active terrain field and update the Surface mesh.
 #[cfg(not(feature = "voxel"))]
 fn paint_material_into_active_field(
     buttons: Res<ButtonInput<MouseButton>>,
@@ -881,9 +880,11 @@ fn paint_material_into_active_field(
     selected: Res<SelectedMaterial>,
     marker: Res<crate::spawn_tools::CursorMarker>,
     over_ui: Res<crate::spawn_tools::PointerOverUi>,
-    mut dirty: ResMut<crate::terrain::TerrainMeshDirty>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut surface: Query<(&mut Mesh3d, &crate::terrain::SandboxTerrain)>,
 ) {
-    let paint_pressed = select_action_binding(settings.as_deref()).is_pressed(&keys, &buttons);
+    let paint_pressed =
+        crate::spawn_tools::select_action_binding(settings.as_deref()).is_pressed(&keys, &buttons);
     if !armed.0 || over_ui.0 || !paint_pressed {
         return;
     }
@@ -894,8 +895,11 @@ fn paint_material_into_active_field(
     let strength = selected.strength.clamp(0.0, 1.0);
     let mode = selected.mode;
     let biome = material_biome_id(selected.material);
-    let mut changed = false;
-    crate::terrain::mutate_active_field_and_remesh(|field| {
+    let mat_name = MaterialRegistry::standard()
+        .get(selected.material)
+        .map(|m| m.name.to_ascii_lowercase())
+        .unwrap_or_default();
+    let new_mesh = crate::terrain::mutate_active_field_and_remesh(|field| {
         let Some((cx, cz)) = field.world_to_cell(centre.x, centre.z) else {
             return;
         };
@@ -928,17 +932,32 @@ fn paint_material_into_active_field(
                 match mode {
                     MaterialPaintMode::Erase => {
                         field.set_biome(x, z, 0);
+                        field.add_height(x, z, -0.15 * strength);
                     }
                     MaterialPaintMode::Replace | MaterialPaintMode::AdditiveDrop => {
                         field.set_biome(x, z, biome);
+                        let dh = if mat_name.contains("water") || mat_name.contains("gas") {
+                            -0.20
+                        } else if mat_name.contains("stone") || mat_name.contains("lava") {
+                            0.25
+                        } else if mat_name.contains("sand") || mat_name.contains("dirt") {
+                            0.12
+                        } else {
+                            0.0
+                        };
+                        if dh != 0.0 {
+                            field.add_height(x, z, dh * strength);
+                        }
                     }
                 }
-                changed = true;
             }
         }
     });
-    if changed {
-        dirty.0 = true;
+    let handle = meshes.add(new_mesh);
+    for (mut mesh, kind) in &mut surface {
+        if kind.0 == crate::terrain::SandboxTerrainKind::Surface {
+            mesh.0 = handle.clone();
+        }
     }
 }
 

@@ -746,9 +746,9 @@ pub const AGENT_STREAM_VERSION: u8 = 1;
 /// hundreds.
 ///
 /// Bit 1 — [`AgentStreamMode::Delta`]: each entry carries an id + a signed
-/// cell delta from the previous tick. Implemented as a future optimization
-/// once the scale law actually pushes agent counts into the thousands (see
-/// the PR alternatives discussion for the threshold rationale).
+/// cell delta from the previous tick. Deltas are decoded as raw per-axis
+/// cell offsets; [`apply_agent_stream_delta`] reconstructs absolute cells
+/// against a previous full snapshot.
 ///
 /// Bits 2..7 — reserved, must be zero on the wire; decoders ignore them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -787,8 +787,8 @@ pub enum AgentStreamMode {
     /// Each entry is a full id + absolute quantized cell.
     Full,
     /// Each entry is id + signed delta cell from the previous tick.
-    /// Reserved for the follow-up delta PR; the v1 envelope accepts the
-    /// flag bit but rejects the payload with [`AgentStreamBinaryError::UnsupportedMode`].
+    /// Raw delta frames decode as entries; callers apply them with
+    /// [`apply_agent_stream_delta`].
     Delta,
 }
 
@@ -878,9 +878,21 @@ pub enum AgentStreamBinaryError {
     TooShort,
     /// Header version is not supported by this decoder.
     UnsupportedVersion(u8),
-    /// Mode flag is reserved (delta is accepted by the flag parser but
-    /// the v1 decoder refuses the payload).
+    /// A function was called with an incompatible stream mode.
     UnsupportedMode(AgentStreamMode),
+    /// A delta entry referenced an id absent from the previous snapshot.
+    UnknownAgentId(u32),
+    /// Per-axis delta addition exceeded the i16 cell range.
+    DeltaOverflow {
+        /// Agent id whose delta overflowed.
+        agent_id: u32,
+        /// Axis (`0` = X, `1` = Y, `2` = Z).
+        axis: u8,
+    },
+    /// A chunked frame disagreed with the first frame on tick, mode or origin.
+    ChunkHeaderMismatch,
+    /// The same agent id appeared in more than one chunk.
+    DuplicateAgentId(u32),
     /// Declared agent count would not fit the buffer.
     LengthMismatch {
         /// Expected byte length.
@@ -984,10 +996,6 @@ pub fn decode_agent_stream_binary(bytes: &[u8]) -> Result<AgentStream, AgentStre
         return Err(AgentStreamBinaryError::UnsupportedVersion(version));
     }
     let flags = AgentStreamFlags(bytes[5]);
-    let mode = flags.mode();
-    if mode == AgentStreamMode::Delta {
-        return Err(AgentStreamBinaryError::UnsupportedMode(mode));
-    }
     let agent_count = u32::from_be_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
     let expected = AGENT_STREAM_HEADER_LEN
         .checked_add(agent_count as usize * AGENT_STREAM_ENTRY_LEN)
@@ -1040,6 +1048,229 @@ pub fn decode_agent_stream_binary(bytes: &[u8]) -> Result<AgentStream, AgentStre
     }
 
     Ok(AgentStream { header, entries })
+}
+
+/// Build a `Delta`-flagged stream from a previous full snapshot and the
+/// current absolute entries.
+///
+/// The previous snapshot is indexed by agent id; the first occurrence wins
+/// for duplicate ids. Every current entry must have a matching previous id,
+/// and each per-axis cell difference must fit an `i16`. The returned bytes
+/// decode to a stream whose entries are signed cell deltas.
+pub fn encode_agent_stream_delta(
+    previous: &AgentStream,
+    current_entries: &[AgentStreamEntry],
+    tick: u64,
+) -> Result<Vec<u8>, AgentStreamBinaryError> {
+    let mut previous_cells: std::collections::HashMap<u32, AgentStreamEntry> =
+        std::collections::HashMap::with_capacity(previous.entries.len());
+    for entry in &previous.entries {
+        previous_cells.entry(entry.id).or_insert(*entry);
+    }
+
+    let mut entries = Vec::with_capacity(current_entries.len());
+    for current in current_entries {
+        let prev = previous_cells
+            .get(&current.id)
+            .ok_or(AgentStreamBinaryError::UnknownAgentId(current.id))?;
+        let axis_delta = |prev_cell: i16, curr_cell: i16| -> Option<i16> {
+            i16::try_from(i32::from(curr_cell) - i32::from(prev_cell)).ok()
+        };
+        entries.push(AgentStreamEntry {
+            id: current.id,
+            cell_x: axis_delta(prev.cell_x, current.cell_x).ok_or(
+                AgentStreamBinaryError::DeltaOverflow {
+                    agent_id: current.id,
+                    axis: 0,
+                },
+            )?,
+            cell_y: axis_delta(prev.cell_y, current.cell_y).ok_or(
+                AgentStreamBinaryError::DeltaOverflow {
+                    agent_id: current.id,
+                    axis: 1,
+                },
+            )?,
+            cell_z: axis_delta(prev.cell_z, current.cell_z).ok_or(
+                AgentStreamBinaryError::DeltaOverflow {
+                    agent_id: current.id,
+                    axis: 2,
+                },
+            )?,
+        });
+    }
+
+    let agent_count =
+        u32::try_from(entries.len()).map_err(|_| AgentStreamBinaryError::LengthMismatch {
+            expected: AGENT_STREAM_MAX_AGENTS as usize * AGENT_STREAM_ENTRY_LEN,
+            actual: entries.len() * AGENT_STREAM_ENTRY_LEN,
+        })?;
+    encode_agent_stream_binary(&AgentStream {
+        header: AgentStreamHeader {
+            tick,
+            agent_count,
+            flags: AgentStreamFlags::delta_snapshot(),
+            origin: previous.header.origin,
+        },
+        entries,
+    })
+}
+
+/// Apply a decoded `Delta` frame to a previous full snapshot.
+///
+/// Each delta entry must match an id in `previous`. Cell addition uses
+/// checked `i32` arithmetic so an out-of-range result is reported as
+/// [`AgentStreamBinaryError::DeltaOverflow`]. The result carries the
+/// delta frame's tick and origin, with its flag switched to `Full` because
+/// the returned entries hold absolute cells again. Entries are returned in
+/// delta order; agents absent from the delta keep their previous cell only
+/// if the caller merges them explicitly (this function does not synthesize
+/// unchanged entries).
+pub fn apply_agent_stream_delta(
+    previous: &AgentStream,
+    delta: &AgentStream,
+) -> Result<AgentStream, AgentStreamBinaryError> {
+    if delta.header.flags.mode() != AgentStreamMode::Delta {
+        return Err(AgentStreamBinaryError::UnsupportedMode(
+            delta.header.flags.mode(),
+        ));
+    }
+    let mut previous_cells: std::collections::HashMap<u32, AgentStreamEntry> =
+        std::collections::HashMap::with_capacity(previous.entries.len());
+    for entry in &previous.entries {
+        previous_cells.entry(entry.id).or_insert(*entry);
+    }
+
+    let mut entries = Vec::with_capacity(delta.entries.len());
+    for entry in &delta.entries {
+        let prev = previous_cells
+            .get(&entry.id)
+            .ok_or(AgentStreamBinaryError::UnknownAgentId(entry.id))?;
+        let add_axis = |prev_cell: i16, delta_cell: i16, axis: u8| {
+            i32::from(prev_cell)
+                .checked_add(i32::from(delta_cell))
+                .and_then(|sum| i16::try_from(sum).ok())
+                .ok_or(AgentStreamBinaryError::DeltaOverflow {
+                    agent_id: entry.id,
+                    axis,
+                })
+        };
+        entries.push(AgentStreamEntry {
+            id: entry.id,
+            cell_x: add_axis(prev.cell_x, entry.cell_x, 0)?,
+            cell_y: add_axis(prev.cell_y, entry.cell_y, 1)?,
+            cell_z: add_axis(prev.cell_z, entry.cell_z, 2)?,
+        });
+    }
+
+    Ok(AgentStream {
+        header: AgentStreamHeader {
+            tick: delta.header.tick,
+            agent_count: delta.header.agent_count,
+            flags: AgentStreamFlags::full_snapshot(),
+            origin: delta.header.origin,
+        },
+        entries,
+    })
+}
+
+/// Split an `AgentStream` into independently decodable F3AS frames.
+///
+/// Each frame holds at most `AGENT_STREAM_MAX_AGENTS` entries so the
+/// per-frame cap from FR-CIV-PROTO3D-014 stays intact; the combined stream
+/// may exceed that cap. Tick, flags and origin are preserved verbatim on
+/// every frame. An empty stream yields one empty frame.
+pub fn encode_agent_stream_chunked(
+    stream: &AgentStream,
+) -> Result<Vec<Vec<u8>>, AgentStreamBinaryError> {
+    if stream.entries.len() as u64 > u64::from(u32::MAX) {
+        return Err(AgentStreamBinaryError::LengthMismatch {
+            expected: AGENT_STREAM_MAX_AGENTS as usize * AGENT_STREAM_ENTRY_LEN,
+            actual: stream.entries.len() * AGENT_STREAM_ENTRY_LEN,
+        });
+    }
+    let chunk_size = AGENT_STREAM_MAX_AGENTS as usize;
+    let mut frames = Vec::with_capacity(stream.entries.len().div_ceil(chunk_size).max(1));
+    let mut offset = 0;
+    loop {
+        let end = (offset + chunk_size).min(stream.entries.len());
+        let chunk = &stream.entries[offset..end];
+        let frame = AgentStream {
+            header: AgentStreamHeader {
+                tick: stream.header.tick,
+                agent_count: u32::try_from(chunk.len()).map_err(|_| {
+                    AgentStreamBinaryError::LengthMismatch {
+                        expected: chunk.len() * AGENT_STREAM_ENTRY_LEN,
+                        actual: chunk.len() * AGENT_STREAM_ENTRY_LEN,
+                    }
+                })?,
+                flags: stream.header.flags,
+                origin: stream.header.origin,
+            },
+            entries: chunk.to_vec(),
+        };
+        frames.push(encode_agent_stream_binary(&frame)?);
+        if end == stream.entries.len() {
+            break;
+        }
+        offset = end;
+    }
+    Ok(frames)
+}
+
+/// Reassemble a stream from frames produced by
+/// [`encode_agent_stream_chunked`].
+///
+/// All frames must share tick, mode and origin. Duplicate agent ids across
+/// (or within) frames are rejected. The combined `agent_count` may exceed
+/// `AGENT_STREAM_MAX_AGENTS` because the cap applies per frame only.
+pub fn decode_agent_stream_chunked(
+    frames: &[Vec<u8>],
+) -> Result<AgentStream, AgentStreamBinaryError> {
+    let mut combined: Option<AgentStream> = None;
+    let mut seen_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    for frame in frames {
+        let stream = decode_agent_stream_binary(frame)?;
+        match combined.as_mut() {
+            None => {
+                for entry in &stream.entries {
+                    if !seen_ids.insert(entry.id) {
+                        return Err(AgentStreamBinaryError::DuplicateAgentId(entry.id));
+                    }
+                }
+                combined = Some(stream);
+            }
+            Some(first) => {
+                if first.header.tick != stream.header.tick
+                    || first.header.flags.mode() != stream.header.flags.mode()
+                    || first.header.origin != stream.header.origin
+                {
+                    return Err(AgentStreamBinaryError::ChunkHeaderMismatch);
+                }
+                for entry in &stream.entries {
+                    if !seen_ids.insert(entry.id) {
+                        return Err(AgentStreamBinaryError::DuplicateAgentId(entry.id));
+                    }
+                }
+                first.entries.extend(stream.entries);
+            }
+        }
+    }
+    let mut combined = combined.unwrap_or(AgentStream {
+        header: AgentStreamHeader {
+            tick: 0,
+            agent_count: 0,
+            flags: AgentStreamFlags::full_snapshot(),
+            origin: GridOriginI32::default(),
+        },
+        entries: Vec::new(),
+    });
+    combined.header.agent_count = u32::try_from(combined.entries.len()).map_err(|_| {
+        AgentStreamBinaryError::LengthMismatch {
+            expected: combined.entries.len() * AGENT_STREAM_ENTRY_LEN,
+            actual: combined.entries.len() * AGENT_STREAM_ENTRY_LEN,
+        }
+    })?;
+    Ok(combined)
 }
 
 #[cfg(test)]
@@ -1599,23 +1830,19 @@ mod tests {
         assert_eq!(unknown.mode(), AgentStreamMode::Full);
     }
 
-    /// Covers FR-CIV-PROTO3D-016 — a `Delta` frame on the wire is rejected by the
-    /// v1 decoder with `UnsupportedMode` (older clients are not expected to
-    /// understand the format).
+    /// Covers FR-CIV-PROTO3D-016 — a `Delta` frame on the wire decodes into
+    /// raw per-agent cell deltas. Applying it requires a previous full frame.
     #[test]
-    fn agent_stream_decode_rejects_delta_mode() {
+    fn agent_stream_decode_accepts_delta_mode() {
         let mut bytes = AGENT_STREAM_MAGIC.to_vec();
         bytes.push(AGENT_STREAM_VERSION);
         bytes.push(AgentStreamFlags::delta_snapshot().0);
         bytes.extend_from_slice(&0u32.to_be_bytes()); // agent_count = 0
         bytes.extend_from_slice(&0u64.to_be_bytes());
         bytes.extend_from_slice(&[0u8; 12]); // origin
-        assert_eq!(
-            decode_agent_stream_binary(&bytes),
-            Err(AgentStreamBinaryError::UnsupportedMode(
-                AgentStreamMode::Delta
-            ))
-        );
+        let decoded = decode_agent_stream_binary(&bytes).expect("delta frame decodes");
+        assert_eq!(decoded.header.flags.mode(), AgentStreamMode::Delta);
+        assert!(decoded.entries.is_empty());
     }
 
     /// Covers FR-CIV-PROTO3D-017 — corrupt magic / short buffer / length mismatch /
@@ -1691,6 +1918,179 @@ mod tests {
         };
         let err = encode_agent_stream_binary(&stream).expect_err("overflow rejected");
         assert!(matches!(err, AgentStreamBinaryError::LengthMismatch { .. }));
+    }
+
+    /// Covers FR-CIV-PROTO3D-016 — Delta encode/decode/apply roundtrip.
+    #[test]
+    fn agent_stream_delta_roundtrip_and_errors() {
+        let previous = AgentStream {
+            header: AgentStreamHeader {
+                tick: 10,
+                agent_count: 3,
+                flags: AgentStreamFlags::full_snapshot(),
+                origin: GridOriginI32 { x: 1, y: -2, z: 3 },
+            },
+            entries: vec![
+                AgentStreamEntry {
+                    id: 1,
+                    cell_x: 100,
+                    cell_y: -50,
+                    cell_z: 0,
+                },
+                AgentStreamEntry {
+                    id: 2,
+                    cell_x: -200,
+                    cell_y: 75,
+                    cell_z: 12,
+                },
+                AgentStreamEntry {
+                    id: 3,
+                    cell_x: i16::MAX,
+                    cell_y: 0,
+                    cell_z: -9,
+                },
+            ],
+        };
+        let current = vec![
+            AgentStreamEntry {
+                id: 2,
+                cell_x: -199,
+                cell_y: 70,
+                cell_z: 20,
+            },
+            AgentStreamEntry {
+                id: 1,
+                cell_x: 90,
+                cell_y: -51,
+                cell_z: 5,
+            },
+        ];
+        let bytes = encode_agent_stream_delta(&previous, &current, 11).expect("delta encode");
+        let decoded = decode_agent_stream_binary(&bytes).expect("delta decode");
+        assert_eq!(decoded.header.flags.mode(), AgentStreamMode::Delta);
+        assert_eq!(decoded.header.tick, 11);
+        let applied = apply_agent_stream_delta(&previous, &decoded).expect("delta apply");
+        assert_eq!(applied.header.flags, AgentStreamFlags::full_snapshot());
+        assert_eq!(applied.header.tick, 11);
+        assert_eq!(applied.header.origin, previous.header.origin);
+        assert_eq!(applied.entries, current);
+
+        // Unknown id is rejected.
+        let unknown_id = vec![AgentStreamEntry {
+            id: 99,
+            cell_x: 0,
+            cell_y: 0,
+            cell_z: 0,
+        }];
+        let err = encode_agent_stream_delta(&previous, &unknown_id, 12).expect_err("unknown id");
+        assert_eq!(err, AgentStreamBinaryError::UnknownAgentId(99));
+
+        // i16 overflow is rejected on apply.
+        let raw_delta = AgentStream {
+            header: AgentStreamHeader {
+                tick: 12,
+                agent_count: 1,
+                flags: AgentStreamFlags::delta_snapshot(),
+                origin: previous.header.origin,
+            },
+            entries: vec![AgentStreamEntry {
+                id: 3,
+                cell_x: 1,
+                cell_y: 0,
+                cell_z: 0,
+            }],
+        };
+        assert_eq!(
+            apply_agent_stream_delta(&previous, &raw_delta),
+            Err(AgentStreamBinaryError::DeltaOverflow {
+                agent_id: 3,
+                axis: 0
+            })
+        );
+
+        // Applying a Full frame is rejected.
+        assert_eq!(
+            apply_agent_stream_delta(&previous, &previous),
+            Err(AgentStreamBinaryError::UnsupportedMode(
+                AgentStreamMode::Full
+            ))
+        );
+    }
+
+    /// Covers FR-CIV-PROTO3D-014/017 — chunked F3AS streams exceed the per-frame
+    /// 65 536-agent cap while each emitted frame stays valid.
+    #[test]
+    fn agent_stream_chunked_roundtrip_over_65k() {
+        let total = AGENT_STREAM_MAX_AGENTS + 5;
+        let entries: Vec<AgentStreamEntry> = (0..total)
+            .map(|i| AgentStreamEntry {
+                id: i,
+                cell_x: (i % 100) as i16,
+                cell_y: -((i % 50) as i16),
+                cell_z: (i % 7) as i16,
+            })
+            .collect();
+        let stream = AgentStream {
+            header: AgentStreamHeader {
+                tick: 42,
+                agent_count: total,
+                flags: AgentStreamFlags::full_snapshot(),
+                origin: GridOriginI32 { x: 4, y: 5, z: 6 },
+            },
+            entries: entries.clone(),
+        };
+
+        let frames = encode_agent_stream_chunked(&stream).expect("chunked encode");
+        assert_eq!(frames.len(), 2);
+        let first = decode_agent_stream_binary(&frames[0]).expect("frame 0");
+        let second = decode_agent_stream_binary(&frames[1]).expect("frame 1");
+        assert_eq!(first.entries.len(), AGENT_STREAM_MAX_AGENTS as usize);
+        assert_eq!(second.entries.len(), 5);
+
+        let combined = decode_agent_stream_chunked(&frames).expect("chunked decode");
+        assert_eq!(combined, stream);
+
+        // Single-frame encoder still rejects the combined stream.
+        assert!(encode_agent_stream_binary(&stream).is_err());
+
+        // Empty stream still emits one valid empty frame.
+        let empty = AgentStream {
+            header: AgentStreamHeader {
+                tick: 7,
+                agent_count: 0,
+                flags: AgentStreamFlags::full_snapshot(),
+                origin: GridOriginI32::default(),
+            },
+            entries: Vec::new(),
+        };
+        let empty_frames = encode_agent_stream_chunked(&empty).expect("empty chunked encode");
+        assert_eq!(empty_frames.len(), 1);
+        assert_eq!(
+            decode_agent_stream_chunked(&empty_frames).expect("empty decode"),
+            empty
+        );
+
+        // Duplicate ids across frames are rejected.
+        let mut dup_frames = frames.clone();
+        let dup = AgentStream {
+            header: AgentStreamHeader {
+                tick: 42,
+                agent_count: 1,
+                flags: AgentStreamFlags::full_snapshot(),
+                origin: GridOriginI32 { x: 4, y: 5, z: 6 },
+            },
+            entries: vec![AgentStreamEntry {
+                id: 0,
+                cell_x: 0,
+                cell_y: 0,
+                cell_z: 0,
+            }],
+        };
+        dup_frames[1] = encode_agent_stream_binary(&dup).expect("dup frame encode");
+        assert_eq!(
+            decode_agent_stream_chunked(&dup_frames),
+            Err(AgentStreamBinaryError::DuplicateAgentId(0))
+        );
     }
 
     /// Covers FR-CIV-PROTO3D — epic: all Frame3d variants losslessly round-trip F3D0 binary envelope.

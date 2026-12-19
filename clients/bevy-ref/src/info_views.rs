@@ -638,7 +638,7 @@ mod plugin {
                 .add_systems(
                     EguiPrimaryContextPass,
                     (draw_nearby_counts_overlay, draw_overlay_availability)
-                        .run_if(crate::menus::in_game),
+                        .run_if(in_state(crate::menus::AppState::Playing)),
                 );
         }
     }

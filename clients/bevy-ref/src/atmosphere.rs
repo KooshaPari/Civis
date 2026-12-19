@@ -1,3 +1,5 @@
+use bevy::light::AtmosphereEnvironmentMapLight;
+use bevy::pbr::{Atmosphere, AtmosphereSettings, ScatteringMedium};
 use bevy::prelude::*;
 use std::f32::consts::{PI, TAU};
 
@@ -14,11 +16,19 @@ pub struct DayNightCycle {
 
 impl Default for DayNightCycle {
     fn default() -> Self {
-        Self { time_of_day: 0.0 }
+        // Start at solar noon (0.75). Phase 0.0 maps the sun below the horizon
+        // in `update_lighting`, so a startup before the first live snapshot
+        // rendered as night with a dim sun.
+        Self { time_of_day: 0.75 }
     }
 }
 
 impl DayNightCycle {
+    /// Current phase in `0.0..1.0` (0.75 = solar noon).
+    pub fn time_of_day(&self) -> f32 {
+        self.time_of_day
+    }
+
     /// Snap presentation phase from a live `sim.snapshot` `is_day` flag.
     pub fn set_from_is_day(&mut self, is_day: bool) {
         self.time_of_day = if is_day { 0.75 } else { 0.25 };
@@ -37,6 +47,70 @@ pub struct StarField;
 #[derive(Component)]
 pub struct WaterSurface;
 
+/// Marker so physical `Atmosphere` + HDR cubemap `AtmosphereEnvironmentMapLight`
+/// are attached to each main `Camera3d` exactly once.
+#[derive(Component)]
+pub struct CameraAtmosphereConfigured;
+
+/// Unit vector pointing FROM the world TOWARD the sun in the sky.
+///
+/// Phase mapping (`time_of_day` in `0.0..1.0`):
+/// - `0.50` = sunrise (horizon, +X)
+/// - `0.75` = solar noon (high in the sky, `y > 0.9`)
+/// - `0.00` / `1.00` = sunset (horizon, -X)
+/// - `0.25` = midnight (`y < -0.9`)
+#[must_use]
+pub fn sun_direction_for_time(time_of_day: f32) -> Vec3 {
+    let sun_angle = (time_of_day - 0.5) * TAU;
+    Vec3::new(sun_angle.cos(), sun_angle.sin(), 0.35).normalize()
+}
+
+/// World transform for the sun `DirectionalLight` at `time_of_day`.
+///
+/// The light is placed above the world along `sun_direction_for_time` and
+/// oriented via `looking_at(Vec3::ZERO, up)` so its `-Z` forward vector shines
+/// **downward** onto the terrain during daytime (`translation.y > 0`,
+/// `forward().y < -0.25` at noon).
+#[must_use]
+pub fn sun_transform_for_time(time_of_day: f32) -> Transform {
+    let sun_pos_dir = sun_direction_for_time(time_of_day);
+    let up = if sun_pos_dir.y.abs() > 0.98 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
+    Transform::from_translation(sun_pos_dir * 500.0).looking_at(Vec3::ZERO, up)
+}
+
+/// Attaches Bevy 0.18's physical `Atmosphere` and real-time HDR cubemap IBL
+/// (`AtmosphereEnvironmentMapLight`) to every main `Camera3d` so all PBR
+/// surfaces receive dynamic sky/horizon reflections and skylight tinting.
+pub fn attach_camera_atmosphere(
+    mut commands: Commands,
+    mut scattering_media: ResMut<Assets<ScatteringMedium>>,
+    cameras: Query<
+        Entity,
+        (
+            With<Camera3d>,
+            Without<CameraAtmosphereConfigured>,
+            Without<crate::minimap::MinimapCamera>,
+        ),
+    >,
+) {
+    for entity in &cameras {
+        let medium = scattering_media.add(ScatteringMedium::default());
+        commands.entity(entity).insert((
+            Atmosphere::earthlike(medium),
+            AtmosphereSettings::default(),
+            AtmosphereEnvironmentMapLight {
+                intensity: 1.0,
+                ..default()
+            },
+            CameraAtmosphereConfigured,
+        ));
+    }
+}
+
 pub fn setup_atmosphere(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -52,18 +126,17 @@ pub fn setup_atmosphere(
     });
     commands.insert_resource(DayNightCycle::default());
 
+    let initial_cycle = DayNightCycle::default();
     commands.spawn((
         SunLight,
         DirectionalLight {
-            // 10 000 lux ≈ bright overcast/sunny day; 15 000 washes out PBR
-            // materials that rely on roughness contrast. `post_fx.rs` re-enables
-            // shadows on this entity via `tune_sun_shadows` when PostFxPlugin is
-            // active; the value here is the safe default for all launch paths.
-            illuminance: 10_000.0,
+            // Physically-based daylight illuminance tuned for Bevy 0.18
+            // Atmosphere + TonyMcMapface/ACES tonemapping.
+            illuminance: 32_000.0,
             shadows_enabled: true,
             ..default()
         },
-        Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -PI / 4.0, PI / 8.0, 0.0)),
+        sun_transform_for_time(initial_cycle.time_of_day()),
     ));
 
     commands.spawn((
@@ -139,6 +212,19 @@ pub fn setup_atmosphere(
         });
 }
 
+/// Logs the startup lighting values so a runtime run can confirm them from logs.
+pub fn log_startup_lighting(
+    ambient: Res<GlobalAmbientLight>,
+    cycle: Res<DayNightCycle>,
+    sun: Query<&DirectionalLight, With<SunLight>>,
+) {
+    let sun_lux = sun.single().map(|light| light.illuminance).unwrap_or(f32::NAN);
+    info!(
+        "civis lighting startup: ambient_brightness={} sun_illuminance={} time_of_day={}",
+        ambient.brightness, sun_lux, cycle.time_of_day()
+    );
+}
+
 pub fn animate_water(
     time: Res<Time>,
     mut query: Query<&mut Transform, With<WaterSurface>>,
@@ -167,8 +253,7 @@ pub fn update_lighting(
     mut star_query: Query<&mut Visibility, (With<StarField>, Without<MoonLight>)>,
 ) {
     let t = cycle.time_of_day;
-    let sun_angle = t * TAU - PI * 0.5;
-    let sun_dir = Vec3::new(sun_angle.cos(), sun_angle.sin(), 0.35).normalize();
+    let sun_dir = sun_direction_for_time(t);
     let moon_dir = -sun_dir;
     let daylight = ((sun_dir.y + 0.15) / 1.15).clamp(0.0, 1.0);
     let sun_color = lerp_color(Color::srgb(1.0, 0.42, 0.18), Color::WHITE, daylight);
@@ -197,13 +282,13 @@ pub fn update_lighting(
             Color::srgb(0.4, 0.5, 0.8).into()
         };
         sun_light.illuminance = if daylight > 0.1 {
-            15_000.0 * daylight.max(0.15)
+            32_000.0 * daylight.max(0.20)
         } else {
             200.0
         };
     }
     if let Ok(mut sun_transform) = sun_transform_query.single_mut() {
-        *sun_transform = Transform::from_rotation(Quat::from_rotation_arc(Vec3::NEG_Z, sun_dir));
+        *sun_transform = sun_transform_for_time(t);
     }
 
     if let Ok((mut moon_light, mut moon_transform, mut moon_visibility)) = moon_query.single_mut() {
@@ -215,7 +300,8 @@ pub fn update_lighting(
         };
         moon_light.color = Color::srgb(0.35, 0.45, 0.75).into();
         moon_light.illuminance = if is_night { 500.0 } else { 0.0 };
-        *moon_transform = Transform::from_rotation(Quat::from_rotation_arc(Vec3::NEG_Z, moon_dir));
+        let moon_up = if moon_dir.y.abs() > 0.98 { Vec3::Z } else { Vec3::Y };
+        *moon_transform = Transform::from_translation(moon_dir * 500.0).looking_at(Vec3::ZERO, moon_up);
     }
 
     if let Ok(mut stars_visibility) = star_query.single_mut() {
@@ -254,4 +340,32 @@ fn star_angles(seed: u32) -> (f32, f32) {
     let theta = u * TAU;
     let phi = (v * 2.0 - 1.0).acos();
     (theta, phi)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_cycle_starts_at_daytime() {
+        let cycle = DayNightCycle::default();
+        assert!((cycle.time_of_day - 0.75).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn sun_starts_above_horizon_and_shines_downward() {
+        let cycle = DayNightCycle::default();
+        let transform = sun_transform_for_time(cycle.time_of_day());
+        assert!(
+            transform.translation.y > 0.0,
+            "sun must be above the world at start, got translation={:?}",
+            transform.translation
+        );
+        let fwd = transform.forward().as_vec3();
+        assert!(
+            fwd.y < -0.25,
+            "sun DirectionalLight must shine downward onto terrain (forward.y < -0.25), got forward={:?}",
+            fwd
+        );
+    }
 }

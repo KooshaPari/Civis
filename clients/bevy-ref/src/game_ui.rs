@@ -8,8 +8,8 @@
 //! bar, a tool-palette + speed-control bottom bar, and a selection inspector.
 
 use crate::menus::GameUiMode;
-use crate::tool_categories::ActiveSubTool;
-use crate::ui_theme::{CHIP_FILL, NEON_HI};
+use crate::tool_categories::{ActiveSubTool, SubTool, CATEGORIES};
+use crate::ui_theme::{CHIP_FILL, NEON_HI, KC_BG_SOFT, KC_DIVIDER, KC_TEXT_1, KC_TEXT_2, KC_TEXT_3};
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts, EguiPlugin, EguiPrimaryContextPass};
 
@@ -24,6 +24,9 @@ use crate::settings_ui::{
 use crate::spawn_tools::{ActiveTool, BuildingSpawnKind, SpawnTool};
 use crate::{AttachMode, LiveEntityKind, SelectedLiveEntity};
 use std::collections::HashMap;
+use crate::terraform_brush::BrushSettings;
+use crate::material_brush_ui::{self, SelectedMaterial};
+use bevy::ecs::system::SystemParam;
 
 /// Active left-panel cluster tab.
 ///
@@ -416,7 +419,9 @@ impl Plugin for GameUiPlugin {
                 // via add_systems(Startup, …) below) — re-applying every frame
                 // causes a "broken lightbulb" flicker between text rendering and
                 // the panel chrome texture paint.
-                (load_tool_icons, load_hud_panel, draw_game_ui).chain(),
+                (load_tool_icons, load_hud_panel, draw_game_ui)
+                    .chain()
+                    .run_if(in_state(crate::menus::AppState::Playing)),
             );
 
         // Apply the keycap theme exactly once at Startup so per-frame theme
@@ -614,6 +619,8 @@ fn draw_game_ui(
     mut speed: ResMut<GameSpeed>,
     mut active_tool: ResMut<ActiveTool>,
     mut building_kind: ResMut<BuildingSpawnKind>,
+    mut active_subtool: ResMut<ActiveSubTool>,
+    mut dock_brush: DockBrushParams<'_>,
     _god_action_toast: Res<GodActionToast>,
     hud_panels: Res<HudPanelAssets>,
 ) {
@@ -655,8 +662,17 @@ fn draw_game_ui(
         chrome,
         &mut active_tool,
         &mut building_kind,
+        &mut active_subtool,
+        dock_brush.brush.as_deref_mut(),
+        dock_brush.selected_material.as_deref_mut(),
         &mut speed,
     );
+}
+
+#[derive(SystemParam)]
+struct DockBrushParams<'w> {
+    brush: Option<ResMut<'w, BrushSettings>>,
+    selected_material: Option<ResMut<'w, SelectedMaterial>>,
 }
 
 /// Compact needs line for the selection inspector (`F 82% · S 70% · …`).
@@ -743,22 +759,298 @@ fn left_sidebar_cluster(
 fn bottom_cluster(
     ctx: &egui::Context,
     panel_tex: Option<egui::TextureId>,
-    chrome: &HudPanelAssets,
+    _chrome: &HudPanelAssets,
     active_tool: &mut ActiveTool,
     building_kind: &mut BuildingSpawnKind,
+    active_subtool: &mut ActiveSubTool,
+    mut brush: Option<&mut BrushSettings>,
+    mut selected_material: Option<&mut SelectedMaterial>,
     speed: &mut GameSpeed,
 ) {
-    egui::Area::new(egui::Id::new("civis_bottom_cluster"))
-        .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -12.0])
+    let active_cat = active_subtool
+        .active_category()
+        .or(active_subtool.open_category)
+        .unwrap_or(0)
+        .min(CATEGORIES.len().saturating_sub(1));
+    let cat = &CATEGORIES[active_cat];
+    let show_drawer = active_subtool.open_category.is_some();
+
+    egui::Area::new(egui::Id::new("civis_bottom_dock"))
+        .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -10.0])
+        .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            show_hud_panel(
-                ui,
-                panel_tex,
-                egui::Margin::symmetric(12, 8),
-                egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.16)),
-                |ui| tool_palette_ui(ui, chrome, active_tool, building_kind, speed),
-            );
+            ui.vertical_centered(|ui| {
+                if show_drawer {
+                    // Floating sub-drawer for active category.
+                    show_hud_panel(
+                        ui,
+                        panel_tex,
+                        egui::Margin::symmetric(12, 10),
+                        egui::Stroke::new(1.0, cat.accent.gamma_multiply(0.22)),
+                        |ui| {
+                            ui.set_max_width(760.0);
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(cat.icon).size(14.0).color(cat.accent));
+                                ui.label(egui::RichText::new(cat.label).color(KC_TEXT_1).strong());
+                                ui.label(egui::RichText::new(cat.hotkey).color(KC_TEXT_3).small());
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("x").on_hover_text("Hide drawer").clicked() {
+                                        active_subtool.open_category = None;
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(active_subtool.current.label())
+                                            .color(cat.accent)
+                                            .small(),
+                                    );
+                                });
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                for &sub in cat.subtools {
+                                    let selected = active_subtool.current == sub;
+                                    let capable = sub.is_active_capable();
+                                    let label = egui::RichText::new(format!("{}  {}", sub.icon(), sub.label()))
+                                        .size(13.0)
+                                        .color(if selected { KC_TEXT_1 } else if capable { KC_TEXT_2 } else { KC_TEXT_3 });
+                                    let fill = if selected {
+                                        cat.accent.gamma_multiply(0.28)
+                                    } else if capable {
+                                        KC_BG_SOFT.gamma_multiply(0.72)
+                                    } else {
+                                        KC_BG_SOFT.gamma_multiply(0.35)
+                                    };
+                                    let stroke = if selected {
+                                        egui::Stroke::new(1.2, cat.accent)
+                                    } else {
+                                        egui::Stroke::new(1.0, KC_DIVIDER)
+                                    };
+                                    let btn = egui::Button::new(label)
+                                        .fill(fill)
+                                        .stroke(stroke)
+                                        .corner_radius(egui::CornerRadius::same(10))
+                                        .min_size(egui::vec2(88.0, 30.0));
+                                    let resp = ui.add_enabled(capable, btn);
+                                    let resp = resp.on_hover_text(if capable {
+                                        format!("{}  ({})", sub.label(), cat.hotkey)
+                                    } else {
+                                        format!("{} (not wired yet)", sub.label())
+                                    });
+                                    if resp.clicked() {
+                                        apply_subtool_selection(
+                                            sub,
+                                            active_subtool,
+                                            active_tool,
+                                            building_kind,
+                                            brush.as_mut().map(|b| &mut **b),
+                                        );
+                                    }
+                                }
+                            });
+
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+                            draw_subtool_controls(
+                                ui,
+                                active_subtool.current,
+                                brush.as_deref_mut(),
+                                selected_material.as_deref_mut(),
+                            );
+                        },
+                    );
+                    ui.add_space(8.0);
+                }
+
+                // Minimal liquid-glass category dock.
+                show_hud_panel(
+                    ui,
+                    panel_tex,
+                    egui::Margin::symmetric(10, 8),
+                    egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.16)),
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                            for (idx, category) in CATEGORIES.iter().enumerate() {
+                                let selected = CATEGORIES[idx].subtools.contains(&active_subtool.current);
+                                let open = active_subtool.open_category == Some(idx);
+                                let fill = if selected {
+                                    category.accent.gamma_multiply(0.24)
+                                } else {
+                                    KC_BG_SOFT.gamma_multiply(0.45)
+                                };
+                                let stroke = if selected || open {
+                                    egui::Stroke::new(1.2, category.accent)
+                                } else {
+                                    egui::Stroke::new(1.0, KC_DIVIDER)
+                                };
+                                let text = egui::RichText::new(format!("{}\n{}", category.icon, category.label))
+                                    .size(12.0)
+                                    .color(if selected { KC_TEXT_1 } else { KC_TEXT_2 });
+                                let btn = egui::Button::new(text)
+                                    .fill(fill)
+                                    .stroke(stroke)
+                                    .corner_radius(egui::CornerRadius::same(14))
+                                    .min_size(egui::vec2(86.0, 44.0));
+                                let resp = ui.add(btn).on_hover_text(format!("{} ({})", category.label, category.hotkey));
+                                if resp.clicked() {
+                                    if active_subtool.open_category == Some(idx) {
+                                        active_subtool.open_category = None;
+                                    } else {
+                                        active_subtool.open_category = Some(idx);
+                                        // Pick first capable subtool in category for immediate use.
+                                        if let Some(&first) = category.subtools.iter().find(|s| s.is_active_capable()) {
+                                            apply_subtool_selection(
+                                                first,
+                                                active_subtool,
+                                                active_tool,
+                                                building_kind,
+                                                brush.as_mut().map(|b| &mut **b),
+                                            );
+                                        } else {
+                                            active_subtool.select_category(idx);
+                                        }
+                                    }
+                                }
+                            }
+
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+                            speed_control_ui(ui, speed);
+                        });
+                    },
+                );
+            });
         });
+}
+
+fn apply_subtool_selection(
+    sub: SubTool,
+    active_subtool: &mut ActiveSubTool,
+    active_tool: &mut ActiveTool,
+    building_kind: &mut BuildingSpawnKind,
+    brush: Option<&mut BrushSettings>,
+) {
+    active_subtool.select_subtool(sub);
+    // Strict mutual exclusion: every subtool resolves to exactly one coarse mode.
+    active_tool.tool = if let Some(tool) = sub.spawn_tool() {
+        tool
+    } else if sub.is_disaster() {
+        SpawnTool::Select
+    } else {
+        SpawnTool::Select
+    };
+    if let Some(kind) = sub.building_kind() {
+        *building_kind = kind;
+    }
+    if let Some(brush) = brush {
+        if let Some(op) = sub.brush_op() {
+            brush.select_op(op);
+        }
+    }
+}
+
+fn draw_subtool_controls(
+    ui: &mut egui::Ui,
+    current: SubTool,
+    brush: Option<&mut BrushSettings>,
+    selected_material: Option<&mut SelectedMaterial>,
+) {
+    ui.vertical(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Brush").color(KC_TEXT_3).small());
+            if let Some(brush) = brush {
+                ui.add(
+                    egui::Slider::new(
+                        &mut brush.radius,
+                        BrushSettings::RADIUS_RANGE.0..=BrushSettings::RADIUS_RANGE.1,
+                    )
+                    .text("radius"),
+                );
+                ui.add(
+                    egui::Slider::new(
+                        &mut brush.strength,
+                        BrushSettings::STRENGTH_RANGE.0..=BrushSettings::STRENGTH_RANGE.1,
+                    )
+                    .text("strength"),
+                );
+                ui.separator();
+                ui.label(egui::RichText::new("shape").color(KC_TEXT_3).small());
+                for shape in crate::terraform_brush::BrushShape::ALL {
+                    ui.selectable_value(&mut brush.shape, shape, shape.label());
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("falloff").color(KC_TEXT_3).small());
+                for falloff in crate::terraform_brush::BrushFalloff::ALL {
+                    ui.selectable_value(&mut brush.falloff, falloff, falloff.label());
+                }
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(format!("mode: {}", brush.op.label()))
+                        .color(KC_TEXT_2)
+                        .small(),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new("radius/strength available in terrain mode")
+                        .color(KC_TEXT_3)
+                        .small(),
+                );
+            }
+        });
+
+        let show_materials = matches!(
+            current,
+            SubTool::Water
+                | SubTool::Sand
+                | SubTool::Dirt
+                | SubTool::Stone
+                | SubTool::Lava
+                | SubTool::Gas
+        );
+        if show_materials {
+            ui.add_space(6.0);
+            if let Some(selected_material) = selected_material {
+                material_brush_ui::draw_material_swatches_compact(ui, selected_material);
+            } else {
+                ui.label(
+                    egui::RichText::new("Material palette unavailable in this build.")
+                        .color(KC_TEXT_3)
+                        .small(),
+                );
+            }
+        }
+
+        ui.add_space(4.0);
+        let hint = match current {
+            SubTool::Meteor
+            | SubTool::Flood
+            | SubTool::Quake
+            | SubTool::Storm
+            | SubTool::Wildfire
+            | SubTool::Plague => "Click terrain to trigger disaster",
+            SubTool::Water | SubTool::Sand | SubTool::Dirt | SubTool::Stone | SubTool::Lava | SubTool::Gas => {
+                "Click/drag terrain to paint material"
+            }
+            SubTool::Raise | SubTool::Lower | SubTool::Flatten | SubTool::PaintBiome => {
+                "Click/drag terrain to sculpt"
+            }
+            SubTool::Road | SubTool::Trail | SubTool::Highway | SubTool::Bridge => "Drag to place route",
+            SubTool::SpawnOrganism | SubTool::SpawnHerd => "Click terrain to spawn",
+            SubTool::House
+            | SubTool::Farm
+            | SubTool::Workshop
+            | SubTool::Market
+            | SubTool::Wall
+            | SubTool::Tower
+            | SubTool::Monument => "Click terrain to place",
+            SubTool::Kill => "Click actor to remove",
+            SubTool::Select | SubTool::Inspect => "Click entity to inspect",
+            _ => "Select an active tool to affect the world",
+        };
+        ui.label(egui::RichText::new(hint).color(KC_TEXT_3).small());
+    });
 }
 
 /// Display name for a civilian wire entry (genome summary or stable id).

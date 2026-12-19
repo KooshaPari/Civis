@@ -1286,7 +1286,7 @@ mod tests {
     fn height_in_range() {
         for z in 0..GRID {
             for x in 0..GRID {
-                let h = field().height[idx(x, z)];
+                let h = default_field().height[idx_in(GRID, x, z)];
                 assert!((0.0..=HEIGHT_SCALE).contains(&h), "h={h}");
             }
         }
@@ -1296,7 +1296,7 @@ mod tests {
     fn not_flat_distant_points_differ() {
         let mut min = f32::MAX;
         let mut max = f32::MIN;
-        for &h in &field().height {
+        for &h in &default_field().height {
             min = min.min(h);
             max = max.max(h);
         }
@@ -1306,8 +1306,12 @@ mod tests {
 
     #[test]
     fn land_ocean_ratio_reasonable() {
-        let land = field().height.iter().filter(|&&h| h >= WATER_LEVEL).count();
-        let ratio = land as f32 / field().height.len() as f32;
+        let land = default_field()
+            .height
+            .iter()
+            .filter(|&&h| h >= WATER_LEVEL)
+            .count();
+        let ratio = land as f32 / default_field().height.len() as f32;
         // The valley-focus generator produces roughly 1/4 land; assert the
         // broad sanity band (0.1..=0.8) so variations keep a meaningful signal.
         assert!((0.1..=0.8).contains(&ratio), "land ratio={ratio}");
@@ -1326,7 +1330,7 @@ mod tests {
     #[test]
     fn biome_variety_at_least_five() {
         let mut seen = [false; 12];
-        for &b in &field().biome {
+        for &b in &default_field().biome {
             seen[b as usize] = true;
         }
         let distinct = seen.iter().filter(|&&s| s).count();
@@ -1346,7 +1350,7 @@ mod tests {
     fn deterministic_same_seed() {
         // Recompute the field from scratch and compare to the cached one.
         let again = generate_field();
-        let cached = field();
+        let cached = default_field();
         assert_eq!(again.height.len(), cached.height.len());
         for (a, b) in again.height.iter().zip(cached.height.iter()) {
             assert!((a - b).abs() < 1e-6);

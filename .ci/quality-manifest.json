@@ -1,9 +1,9 @@
 {
     "version": "1",
     "repo": "Civis",
-    "git_sha": "9799c64a3c1c9b0a773c32e7b315927ef0ae90f2",
-    "content_hash": "9b264e13b46221b23f6cd9162d23e943c5bf99225485a98d124d965a4f049ce2",
-    "created_at": "2026-12-18T22:34:51Z",
+    "git_sha": "d113e6484b46f403d37154107d750201285726f3",
+    "content_hash": "497c5e8ea7e5bbd0e5274f70ce517c7475e13bb4947f49dccdf0c16c7ef6d842",
+    "created_at": "2026-12-19T09:45:42Z",
     "runner": {
         "host": "KOOSHAPARI-DESK",
         "rust": "rustc 1.100.0 (0ef1bc386 2026-11-09)"
@@ -70,5 +70,5 @@
             "status": "skip"
         }
     },
-    "manifest_hash": "3f033880d0cecd521a364a9f6f57858a9acbb1b1a8a132171e0ab432a87beb64"
+    "manifest_hash": "72315ee43829cb21586e7bb906663450b7a9d6c95317ca419db33263b9320ebb"
 }

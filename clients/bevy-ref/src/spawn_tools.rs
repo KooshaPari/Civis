@@ -1049,7 +1049,7 @@ fn handle_spawn_tool_clicks(
             } else {
                 spawn_building.write(SpawnBuildingRequest {
                     position,
-                    kind: BuildingSpawnKind::CityCenter, // Existing standalone structure behavior.
+                    kind: *building_kind,
                 });
             }
         }

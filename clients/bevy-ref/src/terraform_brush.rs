@@ -41,6 +41,17 @@ use crate::spawn_tools::{
     SpawnTool,
 };
 
+/// When true, terraform brush controls are owned by the bottom dock drawer and
+/// the standalone floating Terraform Brush window stays hidden.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerraformBrushDocked(pub bool);
+
+impl Default for TerraformBrushDocked {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+
 /// Brush footprint shape on the XZ plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BrushShape {
@@ -356,6 +367,7 @@ pub struct TerraformBrushPlugin;
 impl Plugin for TerraformBrushPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<BrushSettings>()
+            .init_resource::<TerraformBrushDocked>()
             .init_resource::<BrushStroke>()
             .add_message::<TerraformEditRequest>()
             // Runs after the spawn-tools cursor/pointer systems each frame so the
@@ -608,11 +620,13 @@ fn draw_brush_panel(
     mut contexts: bevy_egui::EguiContexts,
     active: Res<ActiveTool>,
     mut brush: ResMut<BrushSettings>,
+    docked: Res<TerraformBrushDocked>,
     bridge: Option<Res<ServerBridge>>,
 ) {
     use bevy_egui::egui;
 
-    if active.tool != SpawnTool::Terraform {
+    // Bottom dock drawer owns brush controls; avoid a competing floating window.
+    if docked.0 || active.tool != SpawnTool::Terraform {
         return;
     }
     let Ok(ctx) = contexts.ctx_mut() else {

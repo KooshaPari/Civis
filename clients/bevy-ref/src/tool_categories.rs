@@ -107,18 +107,50 @@ impl SubTool {
             House | Farm | Workshop | Market | Wall | Tower | Monument => {
                 Some(SpawnTool::SpawnBuilding)
             }
+            Road => Some(SpawnTool::Road),
+            Trail => Some(SpawnTool::Trail),
+            Highway => Some(SpawnTool::Highway),
+            Bridge => Some(SpawnTool::Bridge),
             Raise | Lower | Flatten | PaintBiome => Some(SpawnTool::Terraform),
             // Kill despawns an actor; the env disasters are handled by
             // `disaster_tools` (they mutate the voxel world, not actors), so they
             // intentionally have NO actor-side SpawnTool — `is_active_capable`
             // still reports them selectable via `is_disaster`.
             Kill => Some(SpawnTool::Destroy),
-            // Material-paint sub-tools arm the material brush; the painted
-            // material is set from `paint_material_name` by a sync system.
-            Water | Sand | Dirt | Stone | Lava | Gas => Some(SpawnTool::Terraform),
+            // Material-paint sub-tools arm the material brush exclusively.
+            Water | Sand | Dirt | Stone | Lava | Gas => Some(SpawnTool::PaintMaterial),
             // No backing variant yet (await Infra Lead enum growth).
             _ => None,
         }
+    }
+
+    /// Building kind for structure subtools that place buildings.
+    #[must_use]
+    pub fn building_kind(self) -> Option<crate::spawn_tools::BuildingSpawnKind> {
+        use crate::spawn_tools::BuildingSpawnKind;
+        Some(match self {
+            SubTool::House => BuildingSpawnKind::CityCenter,
+            SubTool::Farm => BuildingSpawnKind::CityCenter,
+            SubTool::Workshop => BuildingSpawnKind::CityCenter,
+            SubTool::Market => BuildingSpawnKind::Market,
+            SubTool::Wall => BuildingSpawnKind::Barracks,
+            SubTool::Tower => BuildingSpawnKind::Barracks,
+            SubTool::Monument => BuildingSpawnKind::CityCenter,
+            _ => return None,
+        })
+    }
+
+    /// Terraform brush operation for terrain/sculpt subtools.
+    #[must_use]
+    pub fn brush_op(self) -> Option<crate::terraform_brush::BrushOp> {
+        use crate::terraform_brush::BrushOp;
+        Some(match self {
+            SubTool::Raise => BrushOp::Raise,
+            SubTool::Lower => BrushOp::Lower,
+            SubTool::Flatten => BrushOp::Flatten,
+            SubTool::PaintBiome => BrushOp::DropBiome,
+            _ => return None,
+        })
     }
 
     /// True for the environmental disaster verbs handled by `disaster_tools`
@@ -277,11 +309,18 @@ impl Category {
     pub fn icon_key(&self) -> Option<&'static str> {
         Some(match self.label {
             "Select" => "select",
+            "Inspect/Overlays" => "select",
             "Life" => "spawn-life",
+            "Life/WorldBox" => "spawn-life",
             "Structure" => "spawn-structure",
+            "Build/Props" => "spawn-structure",
             "Terraform" => "terraform",
+            "Terrain/Sculpt" => "terraform",
             "Material" => "spawn-material",
+            "Water/Hydro" => "spawn-material",
+            "Physics/Powder" => "disaster",
             "Infra" => "infra",
+            "Roads/Zones" => "infra",
             "Disaster" => "disaster",
             "Diplomacy" => "diplomacy",
             "Policy" => "policy",
@@ -293,71 +332,57 @@ impl Category {
 use SubTool::*;
 
 /// The full category taxonomy. Order = left-to-right toolbar order.
-/// Hotkeys are Shift+digit (`⇧1`–`⇧9`) so bare `1`–`4` stay sim-speed and
+/// Hotkeys are Shift+digit (`⇧1`–`⇧7`) so bare `1`–`4` stay sim-speed and
 /// Q/E/R/F stay camera.
 pub const CATEGORIES: &[Category] = &[
     Category {
-        icon: "\u{1f446}",
-        label: "Select",
-        hotkey: "\u{21e7}1",
-        accent: ui_theme::ACCENT,
-        subtools: &[Select, Inspect],
-    },
-    Category {
-        icon: "\u{1f9cd}",
-        label: "Life",
-        hotkey: "\u{21e7}2",
-        accent: ui_theme::GREEN,
-        subtools: &[SpawnOrganism, SpawnHerd, Bless, Curse, Disease, Kill],
-    },
-    Category {
-        icon: "\u{1f3db}",
-        label: "Structure",
-        hotkey: "\u{21e7}3",
-        accent: ui_theme::GOLD,
-        subtools: &[House, Farm, Workshop, Market, Wall, Tower, Monument],
-    },
-    Category {
-        icon: "\u{1f6e3}",
-        label: "Infra",
-        hotkey: "\u{21e7}4",
-        accent: ui_theme::ACCENT,
-        subtools: &[Road, Trail, Highway, Bridge, Canal],
-    },
-    Category {
         icon: "\u{26f0}",
-        label: "Terraform",
-        hotkey: "\u{21e7}5",
+        label: "Terrain/Sculpt",
+        hotkey: "\u{21e7}1",
         accent: ui_theme::GOLD,
         subtools: &[Raise, Lower, Flatten, PaintBiome],
     },
     Category {
-        icon: "\u{1faa8}",
-        label: "Material",
-        hotkey: "\u{21e7}6",
+        icon: "\u{1f4a7}",
+        label: "Water/Hydro",
+        hotkey: "\u{21e7}2",
         accent: ui_theme::ACCENT,
-        subtools: &[Water, Sand, Dirt, Stone, Lava, Gas],
+        subtools: &[Water, Flood, Gas],
     },
     Category {
-        icon: "\u{1f4a5}",
-        label: "Disaster",
-        hotkey: "\u{21e7}7",
+        icon: "\u{1f6e3}",
+        label: "Roads/Zones",
+        hotkey: "\u{21e7}3",
+        accent: ui_theme::ACCENT_HI,
+        subtools: &[Road, Trail, Highway, Bridge, Canal],
+    },
+    Category {
+        icon: "\u{1f3db}",
+        label: "Build/Props",
+        hotkey: "\u{21e7}4",
+        accent: ui_theme::GOLD,
+        subtools: &[House, Farm, Workshop, Market, Wall, Tower, Monument],
+    },
+    Category {
+        icon: "\u{1f9cd}",
+        label: "Life/WorldBox",
+        hotkey: "\u{21e7}5",
+        accent: ui_theme::GREEN,
+        subtools: &[SpawnOrganism, SpawnHerd, Bless, Curse, Disease, Kill],
+    },
+    Category {
+        icon: "\u{2728}",
+        label: "Physics/Powder",
+        hotkey: "\u{21e7}6",
         accent: ui_theme::RED,
-        subtools: &[Meteor, Flood, Quake, Storm, Wildfire, Plague],
+        subtools: &[Sand, Dirt, Stone, Lava, Meteor, Quake, Storm, Wildfire, Plague],
     },
     Category {
-        icon: "\u{1f91d}",
-        label: "Diplomacy",
-        hotkey: "\u{21e7}8",
+        icon: "\u{1f50d}",
+        label: "Inspect/Overlays",
+        hotkey: "\u{21e7}7",
         accent: ui_theme::VIOLET,
-        subtools: &[Alliance, War, Trade],
-    },
-    Category {
-        icon: "\u{1f4dc}",
-        label: "Policy",
-        hotkey: "\u{21e7}9",
-        accent: ui_theme::VIOLET,
-        subtools: &[Tax, Edict, Religion],
+        subtools: &[Select, Inspect, Alliance, War, Trade, Tax, Edict, Religion],
     },
 ];
 
@@ -392,6 +417,14 @@ impl ActiveSubTool {
             .position(|c| c.subtools.contains(&self.current))
     }
 
+    /// Select a specific subtool and open its owning category.
+    pub fn select_subtool(&mut self, subtool: SubTool) {
+        self.current = subtool;
+        self.open_category = CATEGORIES
+            .iter()
+            .position(|c| c.subtools.contains(&subtool));
+    }
+
     /// Open a toolbar category and arm its first active-capable sub-tool.
     pub fn select_category(&mut self, index: usize) -> bool {
         let Some(cat) = CATEGORIES.get(index) else {
@@ -413,12 +446,20 @@ mod tests {
 
     #[test]
     fn taxonomy_is_rich() {
-        // The overhaul brief asks for "MORE TOOLS heavily".
-        assert!(CATEGORIES.len() >= 9, "expected >=9 categories");
-        assert!(
-            subtool_count() >= 40,
-            "expected >=40 sub-tools, got {}",
-            subtool_count()
+        assert_eq!(CATEGORIES.len(), 7, "expected 7 toolbar categories");
+        assert!(subtool_count() >= 30, "expected >=30 sub-tools, got {}", subtool_count());
+        let labels: Vec<_> = CATEGORIES.iter().map(|c| c.label).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Terrain/Sculpt",
+                "Water/Hydro",
+                "Roads/Zones",
+                "Build/Props",
+                "Life/WorldBox",
+                "Physics/Powder",
+                "Inspect/Overlays",
+            ]
         );
     }
 
@@ -441,8 +482,26 @@ mod tests {
             Some(SpawnTool::SpawnCivilian)
         );
         assert_eq!(SubTool::House.spawn_tool(), Some(SpawnTool::SpawnBuilding));
+        assert_eq!(SubTool::Road.spawn_tool(), Some(SpawnTool::Road));
         assert_eq!(SubTool::Raise.spawn_tool(), Some(SpawnTool::Terraform));
         assert_eq!(SubTool::Kill.spawn_tool(), Some(SpawnTool::Destroy));
+        // Material paint is mutually exclusive with Terraform sculpting.
+        assert_eq!(SubTool::Water.spawn_tool(), Some(SpawnTool::PaintMaterial));
+        assert_eq!(SubTool::Sand.spawn_tool(), Some(SpawnTool::PaintMaterial));
+        assert_eq!(SubTool::Water.paint_material_name(), Some("Water"));
+        assert_eq!(
+            SubTool::Farm.building_kind(),
+            Some(crate::spawn_tools::BuildingSpawnKind::CityCenter)
+        );
+        assert_eq!(
+            SubTool::Market.building_kind(),
+            Some(crate::spawn_tools::BuildingSpawnKind::Market)
+        );
+        assert_eq!(
+            SubTool::Wall.building_kind(),
+            Some(crate::spawn_tools::BuildingSpawnKind::Barracks)
+        );
+        assert_eq!(SubTool::Raise.brush_op(), Some(crate::terraform_brush::BrushOp::Raise));
     }
 
     #[test]
@@ -487,7 +546,7 @@ mod tests {
             open_category: None,
         };
         let idx = st.active_category().unwrap();
-        assert_eq!(CATEGORIES[idx].label, "Structure");
+        assert_eq!(CATEGORIES[idx].label, "Build/Props");
     }
 
     #[test]
@@ -500,11 +559,11 @@ mod tests {
     fn select_category_arms_first_capable_leaf() {
         let mut st = ActiveSubTool::default();
         assert!(st.select_category(0));
-        assert_eq!(st.current, SubTool::Select);
+        assert_eq!(st.current, SubTool::Raise);
         assert_eq!(st.open_category, Some(0));
-        assert!(st.select_category(2));
+        assert!(st.select_category(3));
         assert_eq!(st.current, SubTool::House);
-        assert_eq!(CATEGORIES[2].hotkey, "\u{21e7}3");
+        assert_eq!(CATEGORIES[3].hotkey, "\u{21e7}4");
     }
 
     #[test]

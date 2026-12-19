@@ -3,6 +3,7 @@
 use bevy::pbr::MeshMaterial3d;
 use bevy::prelude::*;
 use bevy::render::view::NoIndirectDrawing;
+use civ_bevy_ref::menus::AppState;
 #[cfg(feature = "models")]
 use civ_bevy_ref::animation::ActorAnimationPlugin;
 #[cfg(feature = "models")]
@@ -124,9 +125,19 @@ fn main() {
             )
                 .chain(),
         )
+        .add_systems(Update, (attach_camera_atmosphere, camera_input))
+        // The title screen covers the viewport with `title-bg.png`. Running the
+        // animated world systems behind it costs ~2 FPS on the main menu, so
+        // gate them on Playing. Paused keeps the last rendered frame, which the
+        // blur/glass panels read correctly.
         .add_systems(
             Update,
-            (camera_input, update_camera, animate_water, update_lighting),
+            (
+                update_camera,
+                animate_water,
+                update_lighting,
+            )
+                .run_if(in_state(AppState::Playing)),
         );
     #[cfg(feature = "egui")]
     {

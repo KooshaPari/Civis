@@ -1088,6 +1088,185 @@ pub fn paint_cluster_icon_label(
     );
 }
 
+// ===========================================================================
+// Reusable Liquid-Glass + Geist + Subtle-Skeuomorphism Widget Primitives
+// ===========================================================================
+
+/// Visual variant for [`pill_button`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PillVariant {
+    /// Highlighted primary action: `#7ebab5` 1px rim + subtle translucent teal tint.
+    Primary,
+    /// Neutral graphite blade with 2-tone bevel.
+    Secondary,
+    /// Destructive action (`DANGER` rim on hover/active).
+    Danger,
+    /// Minimal chrome ghost button (borderless until hovered).
+    Ghost,
+}
+
+/// Top-40% subtle liquid-glass sheen (crisp top highlight fading to transparent).
+pub fn gloss_sheen_40(painter: &egui::Painter, rect: egui::Rect, radius: u8) {
+    let h = (rect.height() * 0.40).min(72.0);
+    if h < 2.0 || rect.width() < 2.0 {
+        return;
+    }
+    let _ = radius;
+    let gloss = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.top() + h));
+    let mut mesh = egui::Mesh::default();
+    let c_top = egui::Color32::from_white_alpha(24);
+    let c_bot = egui::Color32::TRANSPARENT;
+    let i = mesh.vertices.len() as u32;
+    mesh.colored_vertex(gloss.left_top(), c_top);
+    mesh.colored_vertex(gloss.right_top(), c_top);
+    mesh.colored_vertex(gloss.right_bottom(), c_bot);
+    mesh.colored_vertex(gloss.left_bottom(), c_bot);
+    mesh.add_triangle(i, i + 1, i + 2);
+    mesh.add_triangle(i, i + 2, i + 3);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Smooth ease-out hover/selection factor (`0.0..=1.0`) backed by [`UiAnimState`]
+/// in egui temp memory.
+pub fn smooth_hover_factor(ui: &egui::Ui, id: egui::Id, active: bool) -> f32 {
+    let dt = ui.input(|i| i.unstable_dt).clamp(0.0, 0.1);
+    let mut anim = ui.ctx().data(|d| {
+        d.get_temp::<UiAnimState>(id).unwrap_or(UiAnimState {
+            current: if active { 1.0 } else { 0.0 },
+            target: if active { 1.0 } else { 0.0 },
+            half_life_ms: 55.0,
+        })
+    });
+    anim.target = if active { 1.0 } else { 0.0 };
+    ease_towards(&mut anim, dt);
+    if !anim.is_settled() {
+        ui.ctx().request_repaint();
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(id, anim));
+    anim.current.clamp(0.0, 1.0)
+}
+
+/// Uppercase section header with a 2px `#7ebab5` left tick, optional subtitle,
+/// and subtle hairline divider.
+pub fn section_header(ui: &mut egui::Ui, title: &str, subtitle: Option<&str>) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let (tick_rect, _) =
+            ui.allocate_exact_size(egui::vec2(3.0, 16.0), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(tick_rect, egui::CornerRadius::same(1), NEON);
+        ui.label(
+            egui::RichText::new(title.to_uppercase())
+                .size(12.5)
+                .color(TEXT_HI)
+                .strong(),
+        );
+        if let Some(sub) = subtitle {
+            ui.label(egui::RichText::new(sub).size(11.5).color(TEXT_MID));
+        }
+    });
+    ui.add_space(3.0);
+    hairline(ui);
+    ui.add_space(4.0);
+}
+
+/// Beveled obsidian pill/blade button with ease-out hover response.
+pub fn pill_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    variant: PillVariant,
+    min_size: egui::Vec2,
+) -> egui::Response {
+    let desired = egui::vec2(
+        min_size.x.max(label.len() as f32 * 8.0 + 28.0),
+        min_size.y.max(32.0),
+    );
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    let enabled = ui.is_enabled();
+    let hovered = enabled && resp.hovered();
+    let pressed = enabled && resp.is_pointer_button_down_on();
+    let t = smooth_hover_factor(ui, resp.id.with("hover"), hovered);
+
+    let (base_fill, hover_fill, idle_stroke, hot_stroke, text_col) = match variant {
+        PillVariant::Primary => (
+            egui::Color32::from_rgba_premultiplied(24, 38, 40, 236),
+            egui::Color32::from_rgba_premultiplied(30, 50, 52, 244),
+            NEON.gamma_multiply(0.70),
+            NEON_HI,
+            TEXT_HI,
+        ),
+        PillVariant::Secondary => (
+            GRAPHITE_700,
+            GRAPHITE_600,
+            STEEL_300,
+            NEON.gamma_multiply(0.80),
+            TEXT_HI,
+        ),
+        PillVariant::Danger => (
+            egui::Color32::from_rgba_premultiplied(38, 20, 24, 235),
+            egui::Color32::from_rgba_premultiplied(54, 24, 30, 245),
+            DANGER.gamma_multiply(0.55),
+            DANGER,
+            if hovered { TEXT_HI } else { DANGER },
+        ),
+        PillVariant::Ghost => (
+            egui::Color32::TRANSPARENT,
+            GRAPHITE_800,
+            egui::Color32::TRANSPARENT,
+            STEEL_400,
+            if hovered { TEXT_HI } else { TEXT_MID },
+        ),
+    };
+
+    let fill = if !enabled {
+        GRAPHITE_800
+    } else if pressed {
+        GRAPHITE_500
+    } else {
+        lerp_color(base_fill, hover_fill, t)
+    };
+    let stroke = if !enabled {
+        STEEL_300.gamma_multiply(0.45)
+    } else {
+        lerp_color(idle_stroke, hot_stroke, t)
+    };
+    let fg = if enabled { text_col } else { TEXT_LOW };
+
+    let p = ui.painter();
+    p.rect_filled(rect, egui::CornerRadius::same(RADIUS_BTN), fill);
+    if variant != PillVariant::Ghost || hovered {
+        gloss_sheen_40(p, rect, RADIUS_BTN);
+        blade_frame(p, rect.shrink(0.5), pressed);
+    }
+    if stroke != egui::Color32::TRANSPARENT {
+        p.rect_stroke(
+            rect,
+            RADIUS_BTN as f32,
+            egui::Stroke::new(1.0, stroke),
+            egui::StrokeKind::Inside,
+        );
+    }
+    p.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::new(13.0, FontFamily::Proportional),
+        fg,
+    );
+    resp
+}
+
+fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| -> u8 { ((x as f32) + (y as f32 - x as f32) * t).round() as u8 };
+    egui::Color32::from_rgba_premultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -19,7 +19,7 @@ pub(crate) use crate::settings_ui::GameSettings;
 pub(crate) use crate::settings_ui::KeyBinding;
 #[cfg(feature = "egui")]
 use crate::settings_ui::ACTION_SELECT_OR_PICK;
-use crate::terrain::{terrain_height, WORLD_SIZE};
+use crate::terrain::{active_water_level, active_world_size, terrain_height, WORLD_SIZE};
 #[cfg(feature = "voxel")]
 use crate::voxel_sim::VoxelSimState;
 use crate::ws_client::RpcTicket;
@@ -498,6 +498,13 @@ impl Plugin for SpawnToolsPlugin {
             )
                 .chain(),
         );
+        #[cfg(feature = "egui")]
+        app.add_systems(
+            Update,
+            draw_tool_cursor_gizmo
+                .after(update_cursor_marker)
+                .run_if(in_state(crate::menus::AppState::Playing)),
+        );
     }
 }
 
@@ -510,7 +517,13 @@ fn update_pointer_over_ui(
         over_ui.0 = false;
         return;
     };
-    over_ui.0 = ctx.wants_pointer_input() || ctx.is_pointer_over_area();
+    let blocking_layer = ctx
+        .pointer_interact_pos()
+        .or_else(|| ctx.pointer_hover_pos())
+        .and_then(|pos| ctx.layer_id_at(pos))
+        .is_some_and(|layer| layer.order != bevy_egui::egui::Order::Background);
+    over_ui.0 = ctx.is_using_pointer()
+        || (blocking_layer && (ctx.wants_pointer_input() || ctx.is_pointer_over_area()));
 }
 
 #[derive(Component)]
@@ -1201,16 +1214,53 @@ fn resolve_selection_and_destruction(
     }
 }
 
+#[cfg(feature = "egui")]
+fn cursor_radius_for_tool(
+    active: SpawnTool,
+    brush: Option<&crate::terraform_brush::BrushSettings>,
+    mat: Option<&crate::material_brush_ui::SelectedMaterial>,
+) -> f32 {
+    match active {
+        SpawnTool::Terraform => brush.map(|b| b.radius).unwrap_or(18.0),
+        SpawnTool::PaintMaterial => mat.map(|m| m.clamped_size() * 2.0).unwrap_or(6.0),
+        SpawnTool::Destroy => 6.0,
+        SpawnTool::Road | SpawnTool::Trail | SpawnTool::Highway | SpawnTool::Bridge => 4.5,
+        SpawnTool::Select
+        | SpawnTool::SpawnCivilian
+        | SpawnTool::SpawnBuilding
+        | SpawnTool::House
+        | SpawnTool::Farm
+        | SpawnTool::Workshop
+        | SpawnTool::Market
+        | SpawnTool::Wall
+        | SpawnTool::Vehicle
+        | SpawnTool::Weather => 4.5,
+    }
+}
+
+#[cfg(not(feature = "egui"))]
+fn cursor_radius_for_tool(_active: SpawnTool) -> f32 {
+    4.5
+}
+
 fn apply_cursor_marker_visuals(
     marker: Res<CursorMarker>,
+    active: Res<ActiveTool>,
+    #[cfg(feature = "egui")] brush: Option<Res<crate::terraform_brush::BrushSettings>>,
+    #[cfg(feature = "egui")] mat: Option<Res<crate::material_brush_ui::SelectedMaterial>>,
     mut query: Query<(&mut Transform, &mut Visibility), With<SpawnCursorMarker>>,
 ) {
     let Ok((mut transform, mut visibility)) = query.single_mut() else {
         return;
     };
     if let Some(position) = marker.position {
-        transform.translation = position + Vec3::Y * 0.05;
-        transform.scale = Vec3::splat(1.0);
+        #[cfg(feature = "egui")]
+        let radius = cursor_radius_for_tool(active.tool, brush.as_deref(), mat.as_deref());
+        #[cfg(not(feature = "egui"))]
+        let radius = cursor_radius_for_tool(active.tool);
+        let scale = (radius / 1.6).clamp(0.75, 80.0);
+        transform.translation = position + Vec3::Y * 0.08;
+        transform.scale = Vec3::new(scale, 1.0, scale);
         *visibility = if marker.visible {
             Visibility::Visible
         } else {
@@ -1219,6 +1269,51 @@ fn apply_cursor_marker_visuals(
     } else {
         *visibility = Visibility::Hidden;
     }
+}
+
+#[cfg(feature = "egui")]
+fn disaster_radius_for_subtool(sub: Option<&crate::tool_categories::ActiveSubTool>) -> Option<f32> {
+    let kind = sub
+        .map(|s| s.current)
+        .and_then(crate::disaster_tools::DisasterKind::from_subtool)?;
+    if kind.edits_world() {
+        Some(kind.radius())
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "egui")]
+fn draw_tool_cursor_gizmo(
+    mut gizmos: Gizmos,
+    marker: Res<CursorMarker>,
+    active: Res<ActiveTool>,
+    brush: Option<Res<crate::terraform_brush::BrushSettings>>,
+    mat: Option<Res<crate::material_brush_ui::SelectedMaterial>>,
+    sub: Option<Res<crate::tool_categories::ActiveSubTool>>,
+) {
+    let Some(pos) = marker.position else {
+        return;
+    };
+    if !marker.visible {
+        return;
+    }
+    let radius = disaster_radius_for_subtool(sub.as_deref()).unwrap_or(match active.tool {
+        SpawnTool::Terraform => brush.as_deref().map(|b| b.radius).unwrap_or(18.0),
+        SpawnTool::PaintMaterial => mat.as_deref().map(|m| m.clamped_size() * 2.0).unwrap_or(6.0),
+        _ => cursor_radius_for_tool(active.tool, brush.as_deref(), mat.as_deref()),
+    });
+    let y = pos + Vec3::Y * 0.45;
+    let color = Color::srgb(1.0, 0.95, 0.25);
+    let inner_color = Color::srgb(0.2, 1.0, 0.95);
+    let rot = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    let isometry = bevy::math::Isometry3d::new(y, rot);
+    gizmos.circle(isometry, radius.max(0.75), color);
+    gizmos.circle(isometry, (radius * 0.55).max(0.45), inner_color);
+    let arm = (radius * 0.35).clamp(0.8, 10.0);
+    gizmos.line(y + Vec3::new(-arm, 0.0, 0.0), y + Vec3::new(arm, 0.0, 0.0), color);
+    gizmos.line(y + Vec3::new(0.0, 0.0, -arm), y + Vec3::new(0.0, 0.0, arm), color);
+    gizmos.line(y, y + Vec3::Y * (radius * 0.25).clamp(0.8, 8.0), inner_color);
 }
 
 /// Derive the ghost-preview state from the current tool + cursor marker.
@@ -1307,48 +1402,76 @@ fn raycast_to_terrain(origin: Vec3, direction: Vec3) -> Option<Vec3> {
         return None;
     }
 
-    let bounds = WORLD_SIZE * 0.5;
-    let max_distance = 1_000.0;
+    let bounds = active_world_size() * 0.5;
+    let max_distance = (active_world_size() * 4.0).max(2500.0);
     let step = 1.0_f32;
     let mut t = 0.0_f32;
     let mut prev_point = origin;
-    let mut prev_err = terrain_error(prev_point);
+    let mut prev_err = terrain_error(prev_point, bounds);
+    let water_y = active_water_level();
+    let mut water_hit: Option<Vec3> = None;
 
     while t <= max_distance {
         let point = origin + dir * t;
-        if point.x.abs() > bounds || point.z.abs() > bounds {
+        let inside = point.x.abs() <= bounds && point.z.abs() <= bounds;
+        if !inside {
             prev_point = point;
-            prev_err = terrain_error(point);
+            prev_err = terrain_error(point, bounds);
             t += step;
             continue;
         }
 
-        let err = terrain_error(point);
+        let err = terrain_error(point, bounds);
         // Detect crossing from at/above the surface (prev_err <= 0) into the
-        // terrain (err > 0). This is the entry point for a downward ray (e.g. a
-        // spawn/placement raycast). The previous inverted condition only caught
-        // upward rays exiting the terrain, so downward rays never registered.
+        // terrain (err > 0). This is the entry point for a downward ray.
         if err > 0.0 && prev_err <= 0.0 {
-            return Some(refine_terrain_hit(prev_point, point));
+            return Some(refine_terrain_hit(prev_point, point, bounds));
         }
+
+        // Water fallback: when the ray crosses the active water surface inside
+        // bounds while above terrain, keep the first such intersection unless a
+        // real terrain hit occurs first.
+        if water_hit.is_none() {
+            let crossed_water =
+                (prev_point.y >= water_y && point.y <= water_y)
+                    || (prev_point.y <= water_y && point.y >= water_y);
+            if crossed_water {
+                let denom = point.y - prev_point.y;
+                let frac = if denom.abs() < f32::EPSILON {
+                    0.0
+                } else {
+                    ((water_y - prev_point.y) / denom).clamp(0.0, 1.0)
+                };
+                let hit = prev_point + (point - prev_point) * frac;
+                if hit.x.abs() <= bounds && hit.z.abs() <= bounds {
+                    let terrain_y = terrain_height(hit.x + bounds, hit.z + bounds);
+                    if hit.y + 0.001 >= terrain_y {
+                        let mut surface = hit;
+                        surface.y = water_y;
+                        water_hit = Some(surface);
+                    }
+                }
+            }
+        }
+
         prev_point = point;
         prev_err = err;
         t += step;
     }
 
-    None
+    water_hit
 }
 
-fn terrain_error(point: Vec3) -> f32 {
-    terrain_height(point.x + WORLD_SIZE * 0.5, point.z + WORLD_SIZE * 0.5) - point.y
+fn terrain_error(point: Vec3, bounds: f32) -> f32 {
+    terrain_height(point.x + bounds, point.z + bounds) - point.y
 }
 
-fn refine_terrain_hit(start: Vec3, end: Vec3) -> Vec3 {
+fn refine_terrain_hit(start: Vec3, end: Vec3, bounds: f32) -> Vec3 {
     let mut a = start;
     let mut b = end;
     for _ in 0..12 {
         let mid = (a + b) * 0.5;
-        if terrain_error(mid) > 0.0 {
+        if terrain_error(mid, bounds) > 0.0 {
             a = mid;
         } else {
             b = mid;
@@ -1356,7 +1479,7 @@ fn refine_terrain_hit(start: Vec3, end: Vec3) -> Vec3 {
     }
 
     let mut hit = (a + b) * 0.5;
-    hit.y = terrain_height(hit.x + WORLD_SIZE * 0.5, hit.z + WORLD_SIZE * 0.5);
+    hit.y = terrain_height(hit.x + bounds, hit.z + bounds);
     hit
 }
 

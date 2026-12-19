@@ -467,12 +467,13 @@ fn apply_terraform_stamp_to_field(
             if w <= 0.0 {
                 continue;
             }
+            let sculpt_scale = (field.height_scale * 0.03).max(3.5);
             match req.op {
                 BrushOp::Raise | BrushOp::AddLand | BrushOp::RaiseMountain => {
-                    field.add_height(x, z, req.strength.abs() * w);
+                    field.add_height(x, z, req.strength.abs() * sculpt_scale * w);
                 }
                 BrushOp::Lower | BrushOp::DigOcean => {
-                    field.add_height(x, z, -(req.strength.abs() * w));
+                    field.add_height(x, z, -(req.strength.abs() * sculpt_scale * w));
                 }
                 BrushOp::LevelToHeight | BrushOp::Flatten | BrushOp::Slope => {
                     let h = field.height_at(x, z);

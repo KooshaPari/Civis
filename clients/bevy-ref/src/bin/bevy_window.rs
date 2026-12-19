@@ -8,7 +8,9 @@ use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 use bevy_egui::{egui, EguiContexts};
 #[cfg(feature = "models")]
 use civ_bevy_ref::animation::ActorAnimationPlugin;
-use civ_bevy_ref::atmosphere::{animate_water, setup_atmosphere, update_lighting};
+use civ_bevy_ref::atmosphere::{
+    animate_water, log_startup_lighting, setup_atmosphere, update_lighting,
+};
 #[cfg(feature = "egui")]
 use civ_bevy_ref::diplomacy_ui::{DiplomacyBridge, DiplomacyUiPlugin};
 #[cfg(feature = "models")]
@@ -279,7 +281,14 @@ fn main() {
         .insert_resource(ScenePresentation::default())
         .insert_resource(DebugRender::default())
         .insert_resource(OrbitCamera::from_target(CameraTarget::default()))
-        .add_systems(Startup, (setup, setup_atmosphere));
+        .add_systems(
+            Startup,
+            (
+                setup,
+                setup_atmosphere,
+                log_startup_lighting.after(setup_atmosphere),
+            ),
+        );
     #[cfg(feature = "egui")]
     {
         app.add_systems(Update, update_mainmenu_saves);
@@ -311,7 +320,7 @@ fn main() {
                 update_hud,
                 update_minimap,
                 sync_presentation_from_climate.after(apply_live_frames),
-                update_presentation_lighting,
+                update_presentation_lighting.after(update_lighting),
                 animate_water,
                 update_lighting,
             )
@@ -342,7 +351,7 @@ fn main() {
                 update_hud,
                 update_minimap,
                 sync_presentation_from_climate.after(apply_live_frames),
-                update_presentation_lighting,
+                update_presentation_lighting.after(update_lighting),
                 animate_water,
                 update_lighting,
             ),

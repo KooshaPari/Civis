@@ -14,11 +14,19 @@ pub struct DayNightCycle {
 
 impl Default for DayNightCycle {
     fn default() -> Self {
-        Self { time_of_day: 0.0 }
+        // Start at solar noon (0.75). Phase 0.0 maps the sun below the horizon
+        // in `update_lighting`, so a startup before the first live snapshot
+        // rendered as night with a dim sun.
+        Self { time_of_day: 0.75 }
     }
 }
 
 impl DayNightCycle {
+    /// Current phase in `0.0..1.0` (0.75 = solar noon).
+    pub fn time_of_day(&self) -> f32 {
+        self.time_of_day
+    }
+
     /// Snap presentation phase from a live `sim.snapshot` `is_day` flag.
     pub fn set_from_is_day(&mut self, is_day: bool) {
         self.time_of_day = if is_day { 0.75 } else { 0.25 };
@@ -139,6 +147,24 @@ pub fn setup_atmosphere(
         });
 }
 
+/// Logs the startup lighting values so a runtime run can confirm them from logs.
+pub fn log_startup_lighting(
+    ambient: Res<GlobalAmbientLight>,
+    cycle: Res<DayNightCycle>,
+    sun: Query<&DirectionalLight, With<SunLight>>,
+) {
+    let sun_lux = sun
+        .single()
+        .map(|light| light.illuminance)
+        .unwrap_or(f32::NAN);
+    info!(
+        "civis lighting startup: ambient_brightness={} sun_illuminance={} time_of_day={}",
+        ambient.brightness,
+        sun_lux,
+        cycle.time_of_day()
+    );
+}
+
 pub fn animate_water(
     time: Res<Time>,
     mut query: Query<&mut Transform, With<WaterSurface>>,
@@ -254,4 +280,15 @@ fn star_angles(seed: u32) -> (f32, f32) {
     let theta = u * TAU;
     let phi = (v * 2.0 - 1.0).acos();
     (theta, phi)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_cycle_starts_at_daytime() {
+        let cycle = DayNightCycle::default();
+        assert!((cycle.time_of_day - 0.75).abs() < f32::EPSILON);
+    }
 }

@@ -1608,12 +1608,12 @@ fn boundary_flux_pass(
             grid.temperatures[idx] = boundary.ambient_temp;
             grid.saturation[idx] = 0;
         }
-        for face in 0..6 {
+        for (face, mode) in boundary.faces.iter().enumerate() {
             if let BoundaryMode::Inflow {
                 material,
                 rate,
                 temp,
-            } = boundary.faces[face]
+            } = *mode
             {
                 let on_face = (x == 0 && face == BoundaryFace::NegX.index())
                     || (x == x_last && face == BoundaryFace::PosX.index())

@@ -112,8 +112,36 @@ fn refresh_slots_when_needed(mut panel: ResMut<SaveLoadPanel>) {
 enum SaveSlotAction {
     SaveAs(String),
     Load(String),
+    Fork(String),
     Delete(String),
     Refresh,
+}
+
+/// Compute a fresh `<name>-fork` (or `<name>-fork-2`, ...) slot name not yet
+/// present in `existing`.
+#[must_use]
+pub fn next_fork_name(source_name: &str, existing: &[SaveSlotEntry]) -> String {
+    let base = format!("{source_name}-fork");
+    if !existing.iter().any(|s| s.name == base) {
+        return base;
+    }
+    let mut idx = 2u32;
+    loop {
+        let candidate = format!("{source_name}-fork-{idx}");
+        if !existing.iter().any(|s| s.name == candidate) {
+            return candidate;
+        }
+        idx += 1;
+    }
+}
+
+/// Duplicate an existing save slot into a fresh `<name>-fork` slot on disk.
+pub fn fork_save_slot(saves_dir: &Path, source_name: &str) -> Result<String, SaveBundleError> {
+    let existing = list_slots(saves_dir)?;
+    let fork_name = next_fork_name(source_name, &existing);
+    let loaded = load_from_slot(saves_dir, source_name)?;
+    save_to_slot(saves_dir, &fork_name, &loaded)?;
+    Ok(fork_name)
 }
 
 fn render_save_slot_browser(
@@ -139,18 +167,53 @@ fn render_save_slot_browser(
     let mut action = None;
     let has_local_sim = sim.is_some();
 
-    egui::Window::new(egui::RichText::new("Save / Load").color(KC_ACCENT).strong())
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(true)
-        .default_width(480.0)
-        .frame(
-            liquid_glass_frame(egui::Margin::same(18), RADIUS_PANEL)
-                .fill(GLASS_FILL)
-                .inner_margin(egui::Margin::same(18)),
-        )
+    crate::ui_theme::ensure_theme_applied(ctx);
+    let screen = ctx.content_rect();
+    egui::Area::new(egui::Id::new("save_load_docked_backdrop"))
+        .fixed_pos(screen.min)
+        .order(egui::Order::Foreground)
+        .interactable(true)
         .show(ctx, |ui| {
-            save_slot_browser_ui(ui, &mut panel, has_local_sim, &mut action);
+            let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            crate::ui_theme::scrim(ui.painter(), rect, 185);
+        });
+
+    let shell_w = (screen.width() * 0.62).clamp(520.0, 780.0);
+    let shell_h = (screen.height() * 0.72).clamp(420.0, 620.0);
+
+    egui::Area::new(egui::Id::new("save_load_docked_shell"))
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            liquid_glass_frame(egui::Margin::same(20), RADIUS_PANEL)
+                .fill(GLASS_FILL)
+                .show(ui, |ui| {
+                    ui.set_min_size(egui::vec2(shell_w, shell_h));
+                    ui.set_max_size(egui::vec2(shell_w, shell_h));
+                    ui.horizontal(|ui| {
+                        crate::ui_theme::section_header(
+                            ui,
+                            "SAVE / LOAD",
+                            Some("Local save slots in saves/"),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if crate::ui_theme::pill_button(
+                                ui,
+                                "Back",
+                                crate::ui_theme::PillVariant::Secondary,
+                                egui::vec2(84.0, 32.0),
+                            )
+                            .clicked()
+                            {
+                                open = false;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    crate::ui_theme::hairline(ui);
+                    ui.add_space(8.0);
+                    save_slot_browser_ui(ui, &mut panel, has_local_sim, &mut action);
+                });
         });
 
     panel.visible = open;
@@ -244,18 +307,40 @@ fn save_slot_row(
                     ui.label(egui::RichText::new(tick).monospace().small());
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(has_local_sim, egui::Button::new("Delete"))
-                        .clicked()
+                    if crate::ui_theme::pill_button(
+                        ui,
+                        "Delete",
+                        crate::ui_theme::PillVariant::Danger,
+                        egui::vec2(72.0, 28.0),
+                    )
+                    .clicked()
                     {
                         *action = Some(SaveSlotAction::Delete(slot.name.clone()));
                     }
-                    if ui
-                        .add_enabled(has_local_sim, egui::Button::new("Load"))
-                        .clicked()
+                    ui.add_space(4.0);
+                    if crate::ui_theme::pill_button(
+                        ui,
+                        "Fork",
+                        crate::ui_theme::PillVariant::Secondary,
+                        egui::vec2(64.0, 28.0),
+                    )
+                    .clicked()
                     {
-                        *action = Some(SaveSlotAction::Load(slot.name.clone()));
+                        *action = Some(SaveSlotAction::Fork(slot.name.clone()));
                     }
+                    ui.add_space(4.0);
+                    ui.add_enabled_ui(has_local_sim, |ui| {
+                        if crate::ui_theme::pill_button(
+                            ui,
+                            "Load",
+                            crate::ui_theme::PillVariant::Primary,
+                            egui::vec2(72.0, 28.0),
+                        )
+                        .clicked()
+                        {
+                            *action = Some(SaveSlotAction::Load(slot.name.clone()));
+                        }
+                    });
                 });
             });
         });
@@ -338,6 +423,13 @@ fn apply_save_slot_action(
                 Err(err) => panel.last_status = format!("Load failed: {err}"),
             }
         }
+        SaveSlotAction::Fork(name) => match fork_save_slot(&saves_dir, &name) {
+            Ok(fork_name) => {
+                panel.last_status = format!("Forked {name} -> {fork_name}");
+                panel.refresh_requested = true;
+            }
+            Err(err) => panel.last_status = format!("Fork failed: {err}"),
+        },
         SaveSlotAction::Delete(name) => match delete_slot(&saves_dir, &name) {
             Ok(true) => {
                 panel.last_status = format!("Deleted {name}");

@@ -33,7 +33,10 @@ impl Plugin for EntityInspectorPlugin {
                     sync_inspector_from_inspected,
                 ),
             )
-            .add_systems(EguiPrimaryContextPass, draw_entity_inspector_panel);
+            .add_systems(
+                EguiPrimaryContextPass,
+                draw_entity_inspector_panel.run_if(in_state(crate::menus::AppState::Playing)),
+            );
     }
 }
 

@@ -111,7 +111,10 @@ impl Plugin for SandboxEventFeedPlugin {
                     track_sandbox_feed_open_edge,
                 ),
             )
-            .add_systems(EguiPrimaryContextPass, draw_sandbox_event_feed);
+            .add_systems(
+                EguiPrimaryContextPass,
+                draw_sandbox_event_feed.run_if(in_state(crate::menus::AppState::Playing)),
+            );
     }
 }
 

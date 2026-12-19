@@ -254,8 +254,8 @@ mod tests {
         let a = Dna(vec![0u8; class.length]);
         let mut b = a.clone();
         // Flip 10% of bytes — below threshold.
-        for i in 0..(class.length / 10) {
-            b.0[i] = 0xff;
+        for x in b.0.iter_mut().take(class.length / 10) {
+            *x = 0xff;
         }
         assert!(!should_speciate(&a, &b, &class));
         // Flip everything — above threshold.

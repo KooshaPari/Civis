@@ -33,7 +33,10 @@ impl Plugin for ScriptHudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ScriptHudOpen>()
             .add_systems(Update, toggle_script_hud)
-            .add_systems(EguiPrimaryContextPass, draw_script_hud);
+            .add_systems(
+                EguiPrimaryContextPass,
+                draw_script_hud.run_if(in_state(crate::menus::AppState::Playing)),
+            );
     }
 }
 
@@ -100,10 +103,8 @@ fn draw_script_hud(
                 }
 
                 // Allocate space for this glyph cell and draw it
-                let (rect, _) = ui.allocate_exact_size(
-                    egui::vec2(cell_size, cell_size),
-                    egui::Sense::hover(),
-                );
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(cell_size, cell_size), egui::Sense::hover());
 
                 // Draw glyph strokes in the cell
                 draw_glyph_in_rect(ui.painter(), rect, glyph);
@@ -123,7 +124,11 @@ fn draw_script_hud(
 
 /// Draw a single glyph's strokes into a rect via egui painter.
 /// Strokes are normalized to [0, 1]; we scale them to fit the cell with padding.
-fn draw_glyph_in_rect(painter: &egui::Painter, rect: egui::Rect, glyph: &civ_engine::writing::Glyph) {
+fn draw_glyph_in_rect(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    glyph: &civ_engine::writing::Glyph,
+) {
     // Light border around cell
     painter.rect_stroke(
         rect,
@@ -185,7 +190,14 @@ fn draw_glyph_in_rect(painter: &egui::Painter, rect: egui::Rect, glyph: &civ_eng
             painter.line_segment([p0, p1], egui::Stroke::new(stroke_width, stroke_color));
         } else {
             // Approximate arc with 4 segments (simple quadratic bezier approximation)
-            draw_curved_stroke(painter, p0, p1, stroke.curvature, stroke_width, stroke_color);
+            draw_curved_stroke(
+                painter,
+                p0,
+                p1,
+                stroke.curvature,
+                stroke_width,
+                stroke_color,
+            );
         }
     }
 }

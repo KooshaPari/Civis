@@ -87,6 +87,7 @@ impl Plugin for MinimapPlugin {
                 OnEnter(AppState::Playing),
                 (setup_minimap_render_target, setup_minimap).chain(),
             )
+            .add_systems(OnExit(AppState::Playing), cleanup_minimap)
             .add_systems(
                 Update,
                 (
@@ -280,6 +281,29 @@ fn setup_minimap(mut commands: Commands, minimap_target: Res<MinimapRenderTarget
                 MinimapViewport,
             ));
         });
+}
+
+fn cleanup_minimap(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    target: Option<Res<MinimapRenderTarget>>,
+    cameras: Query<Entity, With<MinimapCamera>>,
+    roots: Query<Entity, With<MinimapRoot>>,
+    dots: Query<Entity, With<MinimapDot>>,
+) {
+    for entity in &cameras {
+        commands.entity(entity).despawn();
+    }
+    for entity in &dots {
+        commands.entity(entity).despawn();
+    }
+    for entity in &roots {
+        commands.entity(entity).despawn();
+    }
+    if let Some(target) = target {
+        let _ = images.remove(target.image.id());
+        commands.remove_resource::<MinimapRenderTarget>();
+    }
 }
 
 fn world_to_minimap_uv(position: Vec3) -> Vec2 {

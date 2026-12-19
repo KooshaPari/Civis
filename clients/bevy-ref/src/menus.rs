@@ -562,10 +562,15 @@ pub fn consume_menu_commands(
     gate: Option<ResMut<OutcomeSessionGate>>,
     overlay: Option<ResMut<OutcomeOverlayState>>,
     #[allow(unused_mut)] mut boot: ResMut<WorldGenBoot>,
-    #[allow(unused_mut)] mut game_settings: Option<ResMut<GameSettings>>,
-    #[allow(unused_mut)] mut settings_open: Option<ResMut<SettingsOpen>>,
-    #[allow(unused_mut)] mut game_speed: Option<ResMut<GameSpeed>>,
+    #[allow(unused_mut)]
+    mut settings_ui: (
+        Option<ResMut<GameSettings>>,
+        Option<ResMut<SettingsOpen>>,
+        Option<ResMut<GameSpeed>>,
+    ),
+    mut pending_speed: ResMut<PendingSimSpeed>,
 ) {
+    let (mut game_settings, mut settings_open, mut game_speed) = settings_ui;
     let (bridge, attach_mode) = connection;
     let bridge = if matches!(attach_mode.as_deref(), Some(crate::AttachMode::Standalone)) {
         None
@@ -653,8 +658,17 @@ pub fn consume_menu_commands(
             }
         }
         MainMenuCommand::Resume => {
-            resume_shell_pause(&mut game_mode, game_speed.as_deref_mut());
-            if *state.get() == AppState::Paused {
+            let server_attach = attach_mode
+                .as_deref()
+                .is_some_and(|attach| *attach == crate::AttachMode::Server);
+            resume_from_pause_menu(
+                &mut game_mode,
+                game_speed.as_deref_mut(),
+                server_attach,
+                bridge.as_deref(),
+                &mut pending_speed,
+            );
+            if !server_attach && *state.get() == AppState::Paused {
                 next_state.set(AppState::Playing);
             }
         }
@@ -1053,47 +1067,73 @@ fn register_main_menu_textures(
     asset_server: Res<AssetServer>,
     mut textures: ResMut<MainMenuTitleTextures>,
 ) {
-    if textures.registered {
-        return;
-    }
-    let loaded = |handle: &Option<Handle<Image>>| {
-        handle
-            .as_ref()
-            .is_some_and(|h| matches!(asset_server.load_state(h), LoadState::Loaded))
-    };
-    if !loaded(&titles.background) {
-        return;
-    }
-    // Wordmark is optional; fall back to the logo when only that one loaded.
-    let title_handle = titles.wordmark.as_ref().or(titles.logo.as_ref());
-    if title_handle.is_none_or(|h| !matches!(asset_server.load_state(h), LoadState::Loaded)) {
-        return;
-    }
-    if let Some(handle) = titles.background.as_ref() {
-        textures.background = Some(contexts.add_image(bevy_egui::EguiTextureHandle::Strong(
-            handle.clone(),
-        )));
-    }
-    if let Some(handle) = title_handle {
-        textures.title = Some(contexts.add_image(bevy_egui::EguiTextureHandle::Strong(
-            handle.clone(),
-        )));
-    }
-    if let Some(handle) = titles.loading_background.as_ref() {
-        if matches!(asset_server.load_state(handle), LoadState::Loaded) {
-            textures.loading_background = Some(contexts.add_image(
-                bevy_egui::EguiTextureHandle::Strong(handle.clone()),
-            ));
+    // Register each texture independently as it becomes Loaded. This avoids a
+    // race where loading_background/loading_spinner finish after the initial
+    // title art and would otherwise be skipped forever by a single gate.
+    let mut all_ready = true;
+
+    if textures.background.is_none() {
+        if let Some(handle) = titles.background.as_ref() {
+            if matches!(asset_server.load_state(handle), LoadState::Loaded) {
+                textures.background = Some(contexts.add_image(
+                    bevy_egui::EguiTextureHandle::Strong(handle.clone()),
+                ));
+            } else {
+                all_ready = false;
+            }
         }
     }
-    if let Some(handle) = titles.loading_spinner.as_ref() {
-        if matches!(asset_server.load_state(handle), LoadState::Loaded) {
-            textures.loading_spinner = Some(contexts.add_image(bevy_egui::EguiTextureHandle::Strong(
-                handle.clone(),
-            )));
+
+    if textures.title.is_none() {
+        if let Some(handle) = titles.wordmark.as_ref().or(titles.logo.as_ref()) {
+            if matches!(asset_server.load_state(handle), LoadState::Loaded) {
+                textures.title = Some(contexts.add_image(bevy_egui::EguiTextureHandle::Strong(
+                    handle.clone(),
+                )));
+            } else {
+                all_ready = false;
+            }
         }
     }
-    textures.registered = true;
+
+    if textures.loading_background.is_none() {
+        if let Some(handle) = titles.loading_background.as_ref() {
+            if matches!(asset_server.load_state(handle), LoadState::Loaded) {
+                textures.loading_background = Some(contexts.add_image(
+                    bevy_egui::EguiTextureHandle::Strong(handle.clone()),
+                ));
+            } else {
+                all_ready = false;
+            }
+        }
+    }
+
+    if textures.loading_spinner.is_none() {
+        if let Some(handle) = titles.loading_spinner.as_ref() {
+            if matches!(asset_server.load_state(handle), LoadState::Loaded) {
+                textures.loading_spinner = Some(contexts.add_image(
+                    bevy_egui::EguiTextureHandle::Strong(handle.clone()),
+                ));
+            } else {
+                all_ready = false;
+            }
+        }
+    }
+
+    let needs_bg = titles.background.is_some() && textures.background.is_none();
+    let needs_title = titles
+        .wordmark
+        .as_ref()
+        .or(titles.logo.as_ref())
+        .is_some()
+        && textures.title.is_none();
+    let needs_loading_bg =
+        titles.loading_background.is_some() && textures.loading_background.is_none();
+    let needs_loading_spinner =
+        titles.loading_spinner.is_some() && textures.loading_spinner.is_none();
+
+    textures.registered = !(needs_bg || needs_title || needs_loading_bg || needs_loading_spinner)
+        && all_ready;
 }
 
 /// Docked Liquid-Glass Version History page. Lists every prior version with

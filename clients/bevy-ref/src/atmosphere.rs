@@ -262,8 +262,13 @@ pub fn update_lighting(
     let daylight = ((sun_dir.y + 0.15) / 1.15).clamp(0.0, 1.0);
     let sun_color = lerp_color(Color::srgb(1.0, 0.42, 0.18), Color::WHITE, daylight);
     let dusk_color = Color::srgb(0.85, 0.16, 0.12);
-    let dawn_weight = smoothstep(0.0, 0.16, t) * (1.0 - smoothstep(0.34, 0.5, t));
-    let dusk_weight = smoothstep(0.5, 0.66, t) * (1.0 - smoothstep(0.84, 1.0, t));
+    // Phase convention: sunset=0.00, midnight=0.25, sunrise=0.50, noon=0.75.
+    let dawn_weight = smoothstep(0.34, 0.50, t) * (1.0 - smoothstep(0.50, 0.66, t));
+    let dusk_weight = if t > 0.5 {
+        smoothstep(0.84, 1.0, t)
+    } else {
+        1.0 - smoothstep(0.0, 0.16, t)
+    };
     let night_blue = Color::srgb(0.03, 0.06, 0.16);
     let sky_day = Color::srgb(0.53, 0.76, 0.95);
     let sky_dusk = Color::srgb(0.78, 0.37, 0.23);

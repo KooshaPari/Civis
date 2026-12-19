@@ -246,6 +246,432 @@ pub fn terrain_edge_skirt_mesh() -> Mesh {
     terrain_edge_skirt_mesh_for_field(&active_field())
 }
 
+/// Marker for sandbox terrain entities. `kind` distinguishes the mutable
+/// surface mesh from skirt/bedrock/water so standalone tool systems can
+/// replace only the surface mesh while rebuild_sandbox_world can still despawn
+/// the whole group via `With<SandboxTerrain>`.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SandboxTerrain(pub SandboxTerrainKind);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxTerrainKind {
+    Surface,
+    Skirt,
+    Bedrock,
+    Water,
+}
+
+/// Snapshot of the active terrain field for standalone (non-voxel) mutation.
+#[derive(Clone, Debug)]
+pub struct TerrainFieldData {
+    pub grid: usize,
+    pub world_size: f32,
+    pub height_scale: f32,
+    pub water_level: f32,
+    pub heights: Vec<f32>,
+    pub biomes: Vec<u8>,
+}
+
+impl TerrainFieldData {
+    #[must_use]
+    pub fn idx(&self, x: usize, z: usize) -> usize {
+        z * self.grid + x
+    }
+
+    #[must_use]
+    pub fn in_bounds(&self, x: usize, z: usize) -> bool {
+        x < self.grid && z < self.grid
+    }
+
+    /// World-space XZ (mesh is centered around origin) -> grid cell.
+    #[must_use]
+    pub fn world_to_cell(&self, x: f32, z: f32) -> Option<(usize, usize)> {
+        let half = self.world_size * 0.5;
+        let lx = x + half;
+        let lz = z + half;
+        if lx < 0.0 || lz < 0.0 || lx > self.world_size || lz > self.world_size {
+            return None;
+        }
+        let cell = self.world_size / (self.grid - 1) as f32;
+        let gx = ((lx / cell).round() as isize).clamp(0, (self.grid - 1) as isize) as usize;
+        let gz = ((lz / cell).round() as isize).clamp(0, (self.grid - 1) as isize) as usize;
+        Some((gx, gz))
+    }
+
+    #[must_use]
+    pub fn sample_height(&self, x: f32, z: f32) -> f32 {
+        self.as_field().sample_height(x, z)
+    }
+
+    #[must_use]
+    pub fn surface_mesh(&self) -> Mesh {
+        terrain_mesh_for_field(&self.as_field())
+    }
+
+    #[must_use]
+    pub fn skirt_mesh(&self) -> Mesh {
+        terrain_edge_skirt_mesh_for_field(&self.as_field())
+    }
+
+    fn as_field(&self) -> Field {
+        Field {
+            grid: self.grid,
+            world_size: self.world_size,
+            height_scale: self.height_scale,
+            water_level: self.water_level,
+            height: self.heights.clone(),
+            biome: self.biomes.clone(),
+        }
+    }
+
+    pub fn set_height(&mut self, x: usize, z: usize, h: f32) {
+        if self.in_bounds(x, z) {
+            let i = self.idx(x, z);
+            self.heights[i] = h.clamp(0.0, self.height_scale);
+        }
+    }
+
+    pub fn add_height(&mut self, x: usize, z: usize, dh: f32) {
+        if self.in_bounds(x, z) {
+            let i = self.idx(x, z);
+            self.heights[i] = (self.heights[i] + dh).clamp(0.0, self.height_scale);
+        }
+    }
+
+    pub fn set_biome(&mut self, x: usize, z: usize, biome: u8) {
+        if self.in_bounds(x, z) {
+            let i = self.idx(x, z);
+            self.biomes[i] = biome;
+        }
+    }
+
+    #[must_use]
+    pub fn height_at(&self, x: usize, z: usize) -> f32 {
+        if self.in_bounds(x, z) {
+            self.heights[self.idx(x, z)]
+        } else {
+            0.0
+        }
+    }
+
+    #[must_use]
+    pub fn biome_at(&self, x: usize, z: usize) -> u8 {
+        if self.in_bounds(x, z) {
+            self.biomes[self.idx(x, z)]
+        } else {
+            B_DEEP_OCEAN
+        }
+    }
+}
+
+/// Snapshot the active terrain field.
+#[must_use]
+pub fn snapshot_active_field() -> TerrainFieldData {
+    let f = active_field();
+    TerrainFieldData {
+        grid: f.grid,
+        world_size: f.world_size,
+        height_scale: f.height_scale,
+        water_level: f.water_level,
+        heights: f.height,
+        biomes: f.biome,
+    }
+}
+
+/// Install terrain field data as the active field.
+pub fn install_terrain_field_data(data: TerrainFieldData) {
+    let field = Field {
+        grid: data.grid,
+        world_size: data.world_size,
+        height_scale: data.height_scale,
+        water_level: data.water_level,
+        height: data.heights,
+        biome: data.biomes,
+    };
+    if let Ok(mut active) = active_field_store().write() {
+        *active = field;
+    }
+}
+
+/// Mutate the active terrain field and return the rebuilt surface mesh.
+/// Also updates the active field so terrain_height() sees the new values.
+pub fn mutate_active_field_and_remesh(mut mutate: impl FnMut(&mut TerrainFieldData)) -> Mesh {
+    let mut data = snapshot_active_field();
+    mutate(&mut data);
+    let mesh = data.surface_mesh();
+    install_terrain_field_data(data);
+    mesh
+}
+
+/// Mutate the active terrain field and return rebuilt surface+skirt meshes.
+pub fn mutate_active_field_and_remesh_all(
+    mut mutate: impl FnMut(&mut TerrainFieldData),
+) -> (Mesh, Mesh, f32, f32) {
+    let mut data = snapshot_active_field();
+    mutate(&mut data);
+    let surface = data.surface_mesh();
+    let skirt = data.skirt_mesh();
+    let water_level = data.water_level;
+    let world_size = data.world_size;
+    install_terrain_field_data(data);
+    (surface, skirt, water_level, world_size)
+}
+
+/// Rebuild meshes for the current active field without mutating it.
+#[must_use]
+pub fn rebuild_active_terrain_meshes() -> (Mesh, Mesh, f32, f32) {
+    let data = snapshot_active_field();
+    (data.surface_mesh(), data.skirt_mesh(), data.water_level, data.world_size)
+}
+
+/// Apply a terraform brush stamp to the active heightfield (standalone non-voxel path).
+/// `op`: 0=raise,1=lower,2=level,3=smooth,4=flatten,5=add_land,6=dig_ocean,7=raise_mountain,8=drop_biome.
+pub fn apply_terraform_to_active_field(
+    center: [f32; 3],
+    radius: f32,
+    strength: f32,
+    op: u8,
+    target_height: f32,
+    biome_id: u8,
+) {
+    let mut data = snapshot_active_field();
+    let Some((cx, cz)) = data.world_to_cell(center[0], center[2]) else {
+        return;
+    };
+    let cell = data.world_size / (data.grid - 1) as f32;
+    let r_cells = ((radius / cell).ceil() as i32).max(1);
+    let (cx, cz) = (cx as i32, cz as i32);
+    for dz in -r_cells..=r_cells {
+        for dx in -r_cells..=r_cells {
+            let (x, z) = (cx + dx, cz + dz);
+            if x < 0 || z < 0 || x >= data.grid as i32 || z >= data.grid as i32 {
+                continue;
+            }
+            let (x, z) = (x as usize, z as usize);
+            let wx = x as f32 * cell - data.world_size * 0.5;
+            let wz = z as f32 * cell - data.world_size * 0.5;
+            let dist = ((wx - center[0]).powi(2) + (wz - center[2]).powi(2)).sqrt();
+            if dist > radius {
+                continue;
+            }
+            let w = (1.0 - dist / radius.max(0.001)).powi(2);
+            match op {
+                0 | 5 => data.add_height(x, z, strength.abs() * w),
+                1 | 6 => data.add_height(x, z, -(strength.abs() * w)),
+                7 => data.add_height(x, z, strength.abs() * 2.0 * w),
+                2 | 4 => {
+                    let cur = data.height_at(x, z);
+                    let delta = ((target_height - cur) * (0.2 + 0.8 * w))
+                        .clamp(-strength.abs(), strength.abs());
+                    data.add_height(x, z, delta);
+                }
+                3 => {
+                    let cur = data.height_at(x, z);
+                    let mut sum = 0.0f32;
+                    let mut n = 0.0f32;
+                    for oz in -1i32..=1 {
+                        for ox in -1i32..=1 {
+                            let (nx, nz) = (x as i32 + ox, z as i32 + oz);
+                            if nx >= 0
+                                && nz >= 0
+                                && (nx as usize) < data.grid
+                                && (nz as usize) < data.grid
+                            {
+                                sum += data.height_at(nx as usize, nz as usize);
+                                n += 1.0;
+                            }
+                        }
+                    }
+                    let avg = if n > 0.0 { sum / n } else { cur };
+                    let delta =
+                        ((avg - cur) * (0.15 + 0.85 * w)).clamp(-strength.abs(), strength.abs());
+                    data.add_height(x, z, delta);
+                }
+                8 => {
+                    if w > 0.2 {
+                        data.set_biome(x, z, biome_id);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    install_terrain_field_data(data);
+}
+
+/// Apply a disaster to the active heightfield (standalone non-voxel path).
+/// kind: 0=meteor,1=flood,2=quake,3=storm,4=wildfire,5=plague
+pub fn apply_disaster_to_active_field(center: [f32; 3], kind: u8) {
+    let mut data = snapshot_active_field();
+    let Some((cx, cz)) = data.world_to_cell(center[0], center[2]) else {
+        return;
+    };
+    let cell = data.world_size / (data.grid - 1) as f32;
+    let radius = match kind {
+        0 => 7.0,
+        1 => 9.0,
+        2 => 8.0,
+        3 => 14.0,
+        4 => 8.0,
+        _ => 0.0,
+    };
+    if radius <= 0.0 {
+        return;
+    }
+    let r_cells = ((radius / cell).ceil() as i32).max(1);
+    let (cx, cz) = (cx as i32, cz as i32);
+    for dz in -r_cells..=r_cells {
+        for dx in -r_cells..=r_cells {
+            let (x, z) = (cx + dx, cz + dz);
+            if x < 0 || z < 0 || x >= data.grid as i32 || z >= data.grid as i32 {
+                continue;
+            }
+            let (x, z) = (x as usize, z as usize);
+            let wx = x as f32 * cell - data.world_size * 0.5;
+            let wz = z as f32 * cell - data.world_size * 0.5;
+            let dist = ((wx - center[0]).powi(2) + (wz - center[2]).powi(2)).sqrt();
+            if dist > radius {
+                continue;
+            }
+            let w = (1.0 - dist / radius.max(0.001)).powi(2);
+            match kind {
+                0 => {
+                    data.add_height(x, z, -(radius * 0.35 * w));
+                    if w > 0.5 {
+                        data.set_biome(x, z, B_ROCK);
+                    }
+                }
+                1 => {
+                    let wl = data.water_level - 0.2;
+                    let cur = data.height_at(x, z);
+                    if cur > wl {
+                        data.add_height(x, z, -((cur - wl) * 0.25 * w));
+                    }
+                    if w > 0.4 {
+                        data.set_biome(x, z, B_DEEP_OCEAN);
+                    }
+                }
+                2 => {
+                    let delta =
+                        ((dx as f32 * 1.7 + dz as f32 * 0.9).sin() * 1.5 - 1.0) * w;
+                    data.add_height(x, z, delta);
+                }
+                3 => {
+                    data.add_height(x, z, -0.3 * w);
+                }
+                4 => {
+                    if w > 0.3 {
+                        data.set_biome(x, z, B_ROCK);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    install_terrain_field_data(data);
+}
+
+/// Apply a material paint stamp to the active heightfield (standalone non-voxel path).
+/// mode: 0=replace biome, 1=additive raise+biome, 2=erase (lower toward water).
+pub fn apply_material_to_active_field(center: [f32; 3], radius: f32, mode: u8, material_name: &str) {
+    let mut data = snapshot_active_field();
+    let Some((cx, cz)) = data.world_to_cell(center[0], center[2]) else {
+        return;
+    };
+    let biome = biome_for_material_name(material_name);
+    let cell = data.world_size / (data.grid - 1) as f32;
+    let r_cells = ((radius / cell).ceil() as i32).max(1);
+    let (cx, cz) = (cx as i32, cz as i32);
+    for dz in -r_cells..=r_cells {
+        for dx in -r_cells..=r_cells {
+            let (x, z) = (cx + dx, cz + dz);
+            if x < 0 || z < 0 || x >= data.grid as i32 || z >= data.grid as i32 {
+                continue;
+            }
+            let (x, z) = (x as usize, z as usize);
+            let wx = x as f32 * cell - data.world_size * 0.5;
+            let wz = z as f32 * cell - data.world_size * 0.5;
+            let dist = ((wx - center[0]).powi(2) + (wz - center[2]).powi(2)).sqrt();
+            if dist > radius {
+                continue;
+            }
+            let w = (1.0 - dist / radius.max(0.001)).powi(2);
+            match mode {
+                1 => {
+                    data.add_height(x, z, 0.8 * w);
+                    if w > 0.25 {
+                        data.set_biome(x, z, biome);
+                    }
+                }
+                2 => {
+                    data.add_height(x, z, -0.8 * w);
+                    if w > 0.25 {
+                        data.set_biome(x, z, B_DEEP_OCEAN);
+                    }
+                }
+                _ => {
+                    if w > 0.15 {
+                        data.set_biome(x, z, biome);
+                    }
+                }
+            }
+        }
+    }
+    install_terrain_field_data(data);
+}
+
+fn biome_for_material_name(name: &str) -> u8 {
+    let n = name.to_ascii_lowercase();
+    if n.contains("water") {
+        return B_DEEP_OCEAN;
+    }
+    if n.contains("sand") {
+        return B_BEACH;
+    }
+    if n.contains("snow") || n.contains("ice") {
+        return B_SNOW;
+    }
+    if n.contains("stone")
+        || n.contains("rock")
+        || n.contains("granite")
+        || n.contains("lava")
+        || n.contains("ash")
+    {
+        return B_ROCK;
+    }
+    if n.contains("dirt") || n.contains("soil") || n.contains("clay") {
+        return B_TUNDRA;
+    }
+    B_GRASSLAND
+}
+
+/// Dirty flag for sandbox terrain mesh refresh after standalone tool mutations.
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TerrainMeshDirty(pub bool);
+
+/// Refresh sandbox terrain surface+skirt meshes when a standalone tool mutates
+/// the active terrain field.
+pub fn refresh_sandbox_terrain_mesh(
+    mut dirty: ResMut<TerrainMeshDirty>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut query: Query<(&SandboxTerrain, &mut Mesh3d)>,
+) {
+    if !dirty.0 {
+        return;
+    }
+    dirty.0 = false;
+    let (surface, skirt, _water_level, _world_size) = rebuild_active_terrain_meshes();
+    let surface_handle = meshes.add(surface);
+    let skirt_handle = meshes.add(skirt);
+    for (marker, mut mesh) in &mut query {
+        match marker.0 {
+            SandboxTerrainKind::Surface => mesh.0 = surface_handle.clone(),
+            SandboxTerrainKind::Skirt => mesh.0 = skirt_handle.clone(),
+            SandboxTerrainKind::Bedrock | SandboxTerrainKind::Water => {}
+        }
+    }
+}
+
 fn terrain_edge_skirt_mesh_for_field(f: &Field) -> Mesh {
     let g = f.grid;
     let half = f.world_size * 0.5;

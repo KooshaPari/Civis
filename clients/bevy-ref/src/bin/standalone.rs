@@ -31,7 +31,8 @@ use civ_bevy_ref::{
     resolve_attach_mode_from_env,
     terrain::{
         active_water_level, active_world_size, bedrock_underside_mesh_for_size,
-        install_generated_field, terrain_edge_skirt_mesh, terrain_mesh,
+        install_generated_field, terrain_edge_skirt_mesh, terrain_mesh, SandboxTerrain,
+        SandboxTerrainKind, refresh_sandbox_terrain_mesh, TerrainMeshDirty,
     },
     AttachMode,
 };
@@ -68,6 +69,7 @@ fn main() {
     app.insert_resource(DayNightCycle::default())
         .insert_resource(CameraRig::default())
         .insert_resource(attach_mode)
+        .init_resource::<TerrainMeshDirty>()
         .add_plugins(
             DefaultPlugins
                 .set(bevy::asset::AssetPlugin {
@@ -142,6 +144,7 @@ fn main() {
                 animate_water,
                 update_lighting,
                 animate_foliage_wind,
+                refresh_sandbox_terrain_mesh,
             )
                 .run_if(in_state(AppState::Playing)),
         );
@@ -390,9 +393,6 @@ fn in_sandbox_attach_mode(mode: Res<AttachMode>) -> bool {
     *mode == AttachMode::Standalone
 }
 
-#[derive(Component, Debug, Clone, Copy)]
-struct SandboxTerrain;
-
 fn setup_camera(mut commands: Commands) {
     commands.spawn((
         Camera3d::default(),
@@ -441,7 +441,7 @@ fn rebuild_sandbox_world(
         civ_bevy_ref::pbr_materials::ProceduralSurfaceKind::Terrain,
     );
     commands.spawn((
-        SandboxTerrain,
+        SandboxTerrain(SandboxTerrainKind::Surface),
         Mesh3d(meshes.add(terrain)),
         civ_bevy_ref::menus::LocalTerrainReady,
         MeshMaterial3d(terrain_mat),
@@ -450,7 +450,7 @@ fn rebuild_sandbox_world(
 
     // Watertight side skirts down to bedrock y=-4.0 (no boundary gaps).
     commands.spawn((
-        SandboxTerrain,
+        SandboxTerrain(SandboxTerrainKind::Skirt),
         Mesh3d(meshes.add(terrain_edge_skirt_mesh())),
         MeshMaterial3d(materials.add(StandardMaterial {
             base_color: Color::srgb(0.28, 0.24, 0.20),
@@ -463,7 +463,7 @@ fn rebuild_sandbox_world(
     // Flat dark bedrock underside with glowing emissive lava veins.
     let bedrock_mat = civ_bevy_ref::terrain::bedrock_underside_material(&mut images, &mut materials);
     commands.spawn((
-        SandboxTerrain,
+        SandboxTerrain(SandboxTerrainKind::Bedrock),
         Mesh3d(meshes.add(bedrock_underside_mesh_for_size(world_size))),
         MeshMaterial3d(bedrock_mat),
         Transform::IDENTITY,
@@ -481,7 +481,7 @@ fn spawn_sandbox_water(
     water_level: f32,
 ) {
     commands.spawn((
-        SandboxTerrain,
+        SandboxTerrain(SandboxTerrainKind::Water),
         Mesh3d(meshes.add(Cuboid::new(world_size, 0.2, world_size))),
         MeshMaterial3d(materials.add(StandardMaterial {
             base_color: Color::srgba(0.12, 0.35, 0.62, 0.55),

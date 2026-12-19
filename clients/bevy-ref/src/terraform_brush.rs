@@ -381,6 +381,14 @@ impl Plugin for TerraformBrushPlugin {
         #[cfg(feature = "voxel")]
         app.add_systems(Update, apply_terraform_edits.after(emit_terraform_edits));
 
+        // Standalone (non-voxel) terrain field applier. Mutates the active
+        // terrain heightfield/biomes and marks the sandbox mesh dirty.
+        #[cfg(not(feature = "voxel"))]
+        app.add_systems(
+            Update,
+            apply_terraform_edits_to_active_field.after(emit_terraform_edits),
+        );
+
         #[cfg(feature = "egui")]
         app.add_systems(
             bevy_egui::EguiPrimaryContextPass,
@@ -407,6 +415,104 @@ fn apply_terraform_edits(
         .map_or(STONE, |m| m.id);
     for req in edits.read() {
         apply_one_terraform_edit(&mut sim.grid, req, solid);
+    }
+}
+
+/// Standalone (non-voxel) applier: mutate the active terrain field and mark
+/// the sandbox terrain mesh dirty so the refresh system rebuilds it.
+#[cfg(not(feature = "voxel"))]
+fn apply_terraform_edits_to_active_field(
+    mut edits: MessageReader<TerraformEditRequest>,
+    mut dirty: ResMut<crate::terrain::TerrainMeshDirty>,
+) {
+    let mut any = false;
+    let mut stamps: Vec<TerraformEditRequest> = Vec::new();
+    for req in edits.read() {
+        stamps.push(*req);
+        any = true;
+    }
+    if !any {
+        return;
+    }
+    crate::terrain::mutate_active_field_and_remesh(|field| {
+        for req in &stamps {
+            apply_terraform_stamp_to_field(field, req);
+        }
+    });
+    dirty.0 = true;
+}
+
+#[cfg(not(feature = "voxel"))]
+fn apply_terraform_stamp_to_field(
+    field: &mut crate::terrain::TerrainFieldData,
+    req: &TerraformEditRequest,
+) {
+    let Some((cx, cz)) = field.world_to_cell(req.center.x, req.center.z) else {
+        return;
+    };
+    let cell = field.world_size / (field.grid.saturating_sub(1).max(1) as f32);
+    let radius_cells = (req.radius / cell).ceil().max(1.0) as i32;
+    for dz in -radius_cells..=radius_cells {
+        for dx in -radius_cells..=radius_cells {
+            let x = cx as i32 + dx;
+            let z = cz as i32 + dz;
+            if x < 0 || z < 0 || x >= field.grid as i32 || z >= field.grid as i32 {
+                continue;
+            }
+            let (x, z) = (x as usize, z as usize);
+            let wx = x as f32 * cell - field.world_size * 0.5;
+            let wz = z as f32 * cell - field.world_size * 0.5;
+            let w = req
+                .falloff
+                .apply(req.shape.coverage(wx - req.center.x, wz - req.center.z, req.radius));
+            if w <= 0.0 {
+                continue;
+            }
+            match req.op {
+                BrushOp::Raise | BrushOp::AddLand | BrushOp::RaiseMountain => {
+                    field.add_height(x, z, req.strength.abs() * w);
+                }
+                BrushOp::Lower | BrushOp::DigOcean => {
+                    field.add_height(x, z, -(req.strength.abs() * w));
+                }
+                BrushOp::LevelToHeight | BrushOp::Flatten | BrushOp::Slope => {
+                    let h = field.height_at(x, z);
+                    let target = req.target_height.clamp(0.0, field.height_scale);
+                    let delta = (target - h) * w;
+                    let step = req.strength.abs().max(0.05) * w;
+                    field.set_height(x, z, h + delta.clamp(-step, step));
+                }
+                BrushOp::Smooth => {
+                    let h = field.height_at(x, z);
+                    let mut sum = 0.0;
+                    let mut count = 0.0;
+                    for oz in -1i32..=1 {
+                        for ox in -1i32..=1 {
+                            let nx = x as i32 + ox;
+                            let nz = z as i32 + oz;
+                            if nx >= 0
+                                && nz >= 0
+                                && nx < field.grid as i32
+                                && nz < field.grid as i32
+                            {
+                                sum += field.height_at(nx as usize, nz as usize);
+                                count += 1.0;
+                            }
+                        }
+                    }
+                    if count > 0.0 {
+                        let avg = sum / count;
+                        field.set_height(x, z, h + (avg - h) * (0.25 * w));
+                    }
+                }
+                BrushOp::DropBiome => {
+                    // Stamp biome with brush weight as coverage threshold.
+                    if w >= 0.5 {
+                        field.set_biome(x, z, req.biome_id);
+                    }
+                }
+            }
+        }
     }
 }
 

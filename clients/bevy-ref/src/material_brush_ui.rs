@@ -304,6 +304,11 @@ impl Plugin for MaterialBrushPlugin {
         // The actual world paint only exists when the voxel sim is compiled in.
         #[cfg(feature = "voxel")]
         app.add_systems(Update, paint_into_voxel_grid);
+
+        // Standalone (non-voxel) fallback: paint material as biome onto the
+        // active terrain field so the material brush has a visible effect.
+        #[cfg(not(feature = "voxel"))]
+        app.add_systems(Update, paint_material_into_active_field);
     }
 }
 
@@ -863,6 +868,104 @@ fn voxel_dither(x: i64, y: i64, z: i64, salt: u64) -> f32 {
     h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
     h ^= h >> 33;
     (h >> 40) as f32 / (1u64 << 24) as f32
+}
+
+/// Standalone (non-voxel) material paint: stamp selected material as a biome
+/// on the active terrain field and mark terrain mesh dirty.
+#[cfg(not(feature = "voxel"))]
+fn paint_material_into_active_field(
+    buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    settings: Option<Res<crate::spawn_tools::GameSettings>>,
+    armed: Res<MaterialPaintArmed>,
+    selected: Res<SelectedMaterial>,
+    marker: Res<crate::spawn_tools::CursorMarker>,
+    over_ui: Res<crate::spawn_tools::PointerOverUi>,
+    mut dirty: ResMut<crate::terrain::TerrainMeshDirty>,
+) {
+    let paint_pressed = select_action_binding(settings.as_deref()).is_pressed(&keys, &buttons);
+    if !armed.0 || over_ui.0 || !paint_pressed {
+        return;
+    }
+    let Some(centre) = marker.position else {
+        return;
+    };
+    let radius = selected.clamped_size();
+    let strength = selected.strength.clamp(0.0, 1.0);
+    let mode = selected.mode;
+    let biome = material_biome_id(selected.material);
+    let mut changed = false;
+    crate::terrain::mutate_active_field_and_remesh(|field| {
+        let Some((cx, cz)) = field.world_to_cell(centre.x, centre.z) else {
+            return;
+        };
+        let cell = field.world_size / (field.grid.saturating_sub(1).max(1) as f32);
+        let r_cells = (radius / cell).ceil().max(1.0) as i32;
+        for dz in -r_cells..=r_cells {
+            for dx in -r_cells..=r_cells {
+                let x = cx as i32 + dx;
+                let z = cz as i32 + dz;
+                if x < 0 || z < 0 || x >= field.grid as i32 || z >= field.grid as i32 {
+                    continue;
+                }
+                let (x, z) = (x as usize, z as usize);
+                let wx = x as f32 * cell - field.world_size * 0.5;
+                let wz = z as f32 * cell - field.world_size * 0.5;
+                let dist = ((wx - centre.x).powi(2) + (wz - centre.z).powi(2)).sqrt();
+                if dist > radius {
+                    continue;
+                }
+                if strength < 1.0 {
+                    let h = ((x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        ^ (z as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+                        ^ (selected.material.0 as u64).wrapping_mul(0x1656_67B1_9E37_79F9))
+                        >> 11;
+                    let p = (h as f32) / ((1u64 << 53) as f32);
+                    if p >= strength {
+                        continue;
+                    }
+                }
+                match mode {
+                    MaterialPaintMode::Erase => {
+                        field.set_biome(x, z, 0);
+                    }
+                    MaterialPaintMode::Replace | MaterialPaintMode::AdditiveDrop => {
+                        field.set_biome(x, z, biome);
+                    }
+                }
+                changed = true;
+            }
+        }
+    });
+    if changed {
+        dirty.0 = true;
+    }
+}
+
+#[cfg(not(feature = "voxel"))]
+fn material_biome_id(material: MaterialId) -> u8 {
+    // Best-effort mapping from voxel material ids/names to terrain biome ids.
+    let name = MaterialRegistry::standard()
+        .get(material)
+        .map(|m| m.name.to_ascii_lowercase())
+        .unwrap_or_default();
+    if name.contains("water") {
+        1
+    } else if name.contains("sand") {
+        2
+    } else if name.contains("grass") || name.contains("plant") || name.contains("moss") {
+        5
+    } else if name.contains("snow") || name.contains("ice") {
+        8
+    } else if name.contains("stone") || name.contains("rock") || name.contains("ore") {
+        7
+    } else if name.contains("dirt") || name.contains("soil") || name.contains("mud") {
+        3
+    } else if name.contains("lava") || name.contains("fire") || name.contains("ash") {
+        2
+    } else {
+        ((material.0 as u16 % 9) as u8).max(1)
+    }
 }
 
 #[cfg(test)]

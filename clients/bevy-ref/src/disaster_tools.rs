@@ -111,6 +111,15 @@ impl Plugin for DisasterToolsPlugin {
         app.add_systems(Update, apply_disaster_requests.after(emit_disaster_clicks));
         #[cfg(all(feature = "voxel", not(feature = "egui")))]
         app.add_systems(Update, apply_disaster_requests);
+
+        // Standalone (non-voxel) terrain field applier.
+        #[cfg(all(not(feature = "voxel"), feature = "egui"))]
+        app.add_systems(
+            Update,
+            apply_disaster_requests_to_active_field.after(emit_disaster_clicks),
+        );
+        #[cfg(all(not(feature = "voxel"), not(feature = "egui")))]
+        app.add_systems(Update, apply_disaster_requests_to_active_field);
     }
 }
 
@@ -177,6 +186,110 @@ fn apply_disaster_requests(
             // Always cue audio for a god-tool strike; plague may not edit voxels
             // but still needs a playable feedback beat.
             crate::audio::play_sfx(&mut sfx, crate::audio::SfxKind::Disaster);
+        }
+    }
+}
+
+/// Standalone (non-voxel) disaster applier: mutates the active terrain field
+/// height/biomes for visible god-tool effects and marks the mesh dirty.
+#[cfg(not(feature = "voxel"))]
+fn apply_disaster_requests_to_active_field(
+    mut requests: MessageReader<DisasterRequest>,
+    mut dirty: ResMut<crate::terrain::TerrainMeshDirty>,
+) {
+    let mut any = false;
+    let mut stamps: Vec<DisasterRequest> = Vec::new();
+    for req in requests.read() {
+        stamps.push(*req);
+        any = true;
+    }
+    if !any {
+        return;
+    }
+    crate::terrain::mutate_active_field_and_remesh(|field| {
+        for req in &stamps {
+            apply_disaster_to_field(field, *req);
+        }
+    });
+    dirty.0 = true;
+}
+
+#[cfg(not(feature = "voxel"))]
+fn apply_disaster_to_field(field: &mut crate::terrain::TerrainFieldData, req: DisasterRequest) {
+    let Some((cx, cz)) = field.world_to_cell(req.center.x, req.center.z) else {
+        return;
+    };
+    let cell = field.world_size / (field.grid.saturating_sub(1).max(1) as f32);
+    let r = req.kind.radius();
+    let radius_cells = (r / cell).ceil().max(1.0) as i32;
+    for dz in -radius_cells..=radius_cells {
+        for dx in -radius_cells..=radius_cells {
+            let x = cx as i32 + dx;
+            let z = cz as i32 + dz;
+            if x < 0 || z < 0 || x >= field.grid as i32 || z >= field.grid as i32 {
+                continue;
+            }
+            let (x, z) = (x as usize, z as usize);
+            let wx = x as f32 * cell - field.world_size * 0.5;
+            let wz = z as f32 * cell - field.world_size * 0.5;
+            let dist = ((wx - req.center.x).powi(2) + (wz - req.center.z).powi(2)).sqrt();
+            if dist > r {
+                continue;
+            }
+            let t = 1.0 - (dist / r.max(0.001));
+            let h = field.height_at(x, z);
+            match req.kind {
+                DisasterKind::Meteor => {
+                    let carve = t * 18.0;
+                    field.set_height(x, z, h - carve);
+                    // meteor scorch: set to dirt/ash-like biome id 1 when deep crater
+                    if t > 0.7 {
+                        field.set_biome(x, z, 1);
+                    }
+                }
+                DisasterKind::Flood => {
+                    let target = field.water_level + 1.0;
+                    if h < target {
+                        field.set_height(x, z, h + (target - h) * (0.35 * t));
+                    }
+                }
+                DisasterKind::Quake => {
+                    let delta = (t * 10.0) * ((x as f32 * 0.7 + z as f32 * 1.3).sin());
+                    field.set_height(x, z, h + delta);
+                }
+                DisasterKind::Storm => {
+                    // mild erosion smoothing
+                    let mut sum = 0.0;
+                    let mut count = 0.0;
+                    for oz in -1i32..=1 {
+                        for ox in -1i32..=1 {
+                            let nx = x as i32 + ox;
+                            let nz = z as i32 + oz;
+                            if nx >= 0
+                                && nz >= 0
+                                && nx < field.grid as i32
+                                && nz < field.grid as i32
+                            {
+                                sum += field.height_at(nx as usize, nz as usize);
+                                count += 1.0;
+                            }
+                        }
+                    }
+                    if count > 0.0 {
+                        let avg = sum / count;
+                        field.set_height(x, z, h + (avg - h) * (0.12 * t));
+                    }
+                }
+                DisasterKind::Wildfire => {
+                    // scorch biome to dry/dirt id 2 near center
+                    if t > 0.3 {
+                        field.set_biome(x, z, 2);
+                    }
+                }
+                DisasterKind::Plague => {
+                    // no terrain change; population-only in server mode
+                }
+            }
         }
     }
 }

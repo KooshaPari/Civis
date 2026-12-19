@@ -894,6 +894,9 @@ fn handle_spawn_tool_clicks(
     mut pending: PendingToolRequests,
     mode: Option<Res<crate::AttachMode>>,
     #[cfg(feature = "egui")] brush: Option<Res<crate::material_brush_ui::SelectedMaterial>>,
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     for event in mouse_wheel.read() {
         if active.tool != SpawnTool::SpawnBuilding {
@@ -1071,6 +1074,14 @@ fn handle_spawn_tool_clicks(
                         ],
                     }),
                 );
+            } else if bridge.is_none() && live.is_none() {
+                spawn_standalone_road_segment(
+                    &mut commands,
+                    &mut meshes,
+                    &mut materials,
+                    active.tool,
+                    position,
+                );
             }
         }
         SpawnTool::Vehicle => {
@@ -1086,9 +1097,77 @@ fn handle_spawn_tool_clicks(
                         "z": position.z,
                     }),
                 );
+            } else if bridge.is_none() && live.is_none() {
+                spawn_standalone_vehicle(&mut commands, &mut meshes, &mut materials, position);
             }
         }
     }
+}
+
+fn spawn_standalone_road_segment(
+    commands: &mut Commands,
+    meshes: &mut ResMut<Assets<Mesh>>,
+    materials: &mut ResMut<Assets<StandardMaterial>>,
+    tool: SpawnTool,
+    position: Vec3,
+) {
+    let half = WORLD_SIZE * 0.5;
+    let start = position;
+    let mut end = position + Vec3::new(5.0, 0.0, 5.0);
+    end.y = terrain_height(end.x + half, end.z + half);
+    let delta = end - start;
+    let length = delta.length().max(0.1);
+    let mid = (start + end) * 0.5;
+    let yaw = delta.x.atan2(delta.z);
+    let (width, thickness, color) = match tool {
+        SpawnTool::Trail => (1.4, 0.15, Color::srgb(0.55, 0.45, 0.30)),
+        SpawnTool::Highway => (4.2, 0.25, Color::srgb(0.22, 0.22, 0.24)),
+        SpawnTool::Bridge => (3.2, 0.45, Color::srgb(0.45, 0.36, 0.28)),
+        _ => (2.4, 0.2, Color::srgb(0.35, 0.33, 0.31)),
+    };
+    let y = mid.y + thickness * 0.5 + 0.05;
+    commands.spawn((
+        Mesh3d(meshes.add(Cuboid::new(width, thickness, length))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: color,
+            perceptual_roughness: 0.9,
+            metallic: 0.02,
+            ..default()
+        })),
+        Transform::from_xyz(mid.x, y, mid.z).with_rotation(Quat::from_rotation_y(yaw)),
+        Name::new(format!("Standalone{:?}", tool)),
+    ));
+}
+
+fn spawn_standalone_vehicle(
+    commands: &mut Commands,
+    meshes: &mut ResMut<Assets<Mesh>>,
+    materials: &mut ResMut<Assets<StandardMaterial>>,
+    position: Vec3,
+) {
+    let body_y = position.y + 0.6;
+    commands.spawn((
+        Mesh3d(meshes.add(Cuboid::new(1.8, 0.8, 3.2))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.72, 0.22, 0.18),
+            perceptual_roughness: 0.45,
+            metallic: 0.25,
+            ..default()
+        })),
+        Transform::from_xyz(position.x, body_y, position.z),
+        Name::new("StandaloneVehicle"),
+    ));
+    commands.spawn((
+        Mesh3d(meshes.add(Cuboid::new(1.4, 0.6, 1.2))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.85, 0.86, 0.9),
+            perceptual_roughness: 0.2,
+            metallic: 0.1,
+            ..default()
+        })),
+        Transform::from_xyz(position.x, body_y + 0.65, position.z - 0.2),
+        Name::new("StandaloneVehicleCab"),
+    ));
 }
 
 fn resolve_selection_and_destruction(

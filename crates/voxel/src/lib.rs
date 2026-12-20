@@ -55,6 +55,7 @@ pub mod scale_stream;
 pub mod stream;
 pub mod window;
 pub mod terrain_gen;
+pub mod hydrology;
 pub mod worldgen;
 
 pub use hud::{

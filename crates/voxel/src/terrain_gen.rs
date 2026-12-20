@@ -1360,7 +1360,11 @@ fn compute_flow_accumulation(heights: &[f32], grid: usize) -> Vec<f32> {
                 let nx = (x as isize + dx) as usize;
                 let nz = (z as isize + dz) as usize;
                 let ni = nz * grid + nx;
-                let dist = if dx != 0 && dz != 0 { 1.414_213_5 } else { 1.0 };
+                let dist = if dx != 0 && dz != 0 {
+                    std::f32::consts::SQRT_2
+                } else {
+                    1.0
+                };
                 let slope = (here - heights[ni]) / dist;
                 if slope > best_slope {
                     best_slope = slope;

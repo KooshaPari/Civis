@@ -4509,7 +4509,6 @@ mod nfr_p_04_tests {
         engine::job_type_for_civilian_id, Citizen, Fixed, MilitaryUnit, Position, Simulation,
         UnitType,
     };
-    use hecs::World;
     use std::time::Instant;
 
     // NFR-P-04 — 10k-citizen tick p50 regression smoke (spec budget: < 30 ms).

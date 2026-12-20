@@ -303,6 +303,7 @@ fn main() {
                 apply_spectator_meta,
                 sync_live_hud_stats,
             )
+                .chain()
                 .run_if(in_state(AppState::Playing)),
         );
         app.add_systems(
@@ -350,7 +351,8 @@ fn main() {
                 update_presentation_lighting.after(update_lighting),
                 animate_water,
                 update_lighting,
-            ),
+            )
+                .chain(),
         );
     }
     #[cfg(feature = "egui")]
@@ -809,11 +811,21 @@ fn orbit_camera_input(
         .map(|interaction| *interaction != Interaction::None)
         .unwrap_or(false);
 
-    let rotate_pressed = action_pressed(
+    let configured_rotate = {
         #[cfg(feature = "egui")]
-        settings.as_deref(),
-        civ_bevy_ref::settings_ui::ACTION_CAMERA_ROTATE,
-        KeyBinding::Mouse(MouseButton::Left),
+        {
+            settings
+                .as_deref()
+                .and_then(|s| s.key_for(civ_bevy_ref::settings_ui::ACTION_CAMERA_ROTATE))
+                .unwrap_or(KeyBinding::Mouse(MouseButton::Right))
+        }
+        #[cfg(not(feature = "egui"))]
+        {
+            KeyBinding::Mouse(MouseButton::Right)
+        }
+    };
+    let rotate_pressed = civ_bevy_ref::camera::orbit_gesture(
+        configured_rotate,
         &keys,
         &mouse_buttons,
     );

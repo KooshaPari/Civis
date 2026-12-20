@@ -78,6 +78,29 @@ fn egui_capture_state(egui_contexts: &mut Query<&mut bevy_egui::EguiContext>) ->
     (wants_pointer, wants_keyboard)
 }
 
+/// Pure orbit-gesture policy shared by camera shells.
+///
+/// World camera orbit is a Right-drag or Alt+Left / Alt+Middle drag. A plain
+/// left click always belongs to tools (select, spawn, terraform, paint), so it
+/// must never be consumed as camera motion. `rotate_binding` is the configured
+/// Rotate Camera binding; non-left bindings are honoured as-is (including Key).
+#[cfg(feature = "egui")]
+#[must_use]
+pub fn orbit_gesture(
+    rotate_binding: KeyBinding,
+    keys: &ButtonInput<KeyCode>,
+    mouse: &ButtonInput<MouseButton>,
+) -> bool {
+    match rotate_binding {
+        KeyBinding::Mouse(MouseButton::Left) => {
+            let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+            alt
+                && (mouse.pressed(MouseButton::Left) || mouse.pressed(MouseButton::Middle))
+        }
+        other => other.is_pressed(keys, mouse),
+    }
+}
+
 #[cfg(feature = "egui")]
 pub fn camera_input(
     time: Res<Time>,
@@ -807,4 +830,63 @@ mod tests {
             "distance must not change from a W press alone"
         );
     }
+    #[cfg(feature = "egui")]
+    #[test]
+    fn orbit_gesture_rejects_plain_left_even_when_bound_to_rotate() {
+        let mut app = App::new();
+        app.insert_resource(ButtonInput::<KeyCode>::default());
+        app.insert_resource(ButtonInput::<MouseButton>::default());
+        {
+            let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mouse.press(MouseButton::Left);
+        }
+        let keys = app.world().resource::<ButtonInput<KeyCode>>();
+        let mouse = app.world().resource::<ButtonInput<MouseButton>>();
+        assert!(!orbit_gesture(
+            KeyBinding::Mouse(MouseButton::Left),
+            keys,
+            mouse,
+        ));
+    }
+
+    #[cfg(feature = "egui")]
+    #[test]
+    fn orbit_gesture_allows_rotate_binding_other_than_left() {
+        let mut app = App::new();
+        app.insert_resource(ButtonInput::<KeyCode>::default());
+        app.insert_resource(ButtonInput::<MouseButton>::default());
+        {
+            let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mouse.press(MouseButton::Right);
+        }
+        let keys = app.world().resource::<ButtonInput<KeyCode>>();
+        let mouse = app.world().resource::<ButtonInput<MouseButton>>();
+        assert!(orbit_gesture(
+            KeyBinding::Mouse(MouseButton::Right),
+            keys,
+            mouse,
+        ));
+    }
+
+    #[cfg(feature = "egui")]
+    #[test]
+    fn orbit_gesture_allows_alt_left_even_when_rotate_bound_to_left() {
+        let mut app = App::new();
+        app.insert_resource(ButtonInput::<KeyCode>::default());
+        app.insert_resource(ButtonInput::<MouseButton>::default());
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::AltLeft);
+            let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mouse.press(MouseButton::Left);
+        }
+        let keys = app.world().resource::<ButtonInput<KeyCode>>();
+        let mouse = app.world().resource::<ButtonInput<MouseButton>>();
+        assert!(orbit_gesture(
+            KeyBinding::Mouse(MouseButton::Left),
+            keys,
+            mouse,
+        ));
+    }
+
 }

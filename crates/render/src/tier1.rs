@@ -334,4 +334,46 @@ mod tests {
         pool.begin_frame();
         assert_eq!(pool.pin_tier3(999_999, 1), PinResult::PoolFull);
     }
+
+    #[test]
+    fn unknown_distance_is_not_admitted_to_hydration_pool() {
+        let mut pool = Tier2HydrationPool::new();
+        pool.begin_frame();
+        assert_eq!(
+            pool.try_hydrate(1, 0, f32::NAN, 100.0),
+            HydrationDecision::OutsideFocusRadius
+        );
+        assert_eq!(
+            pool.try_hydrate(2, 0, f32::INFINITY, 100.0),
+            HydrationDecision::OutsideFocusRadius
+        );
+        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.total_hydrations(), 0);
+
+        // Finite radius boundary remains admissible.
+        assert_eq!(
+            pool.try_hydrate(3, 0, 100.0, 100.0),
+            HydrationDecision::Hydrated
+        );
+    }
+
+    #[test]
+    fn unknown_distance_keeps_entity_hydrated_until_valid_measurement() {
+        let mut pool = Tier2HydrationPool::new();
+        pool.begin_frame();
+        assert_eq!(
+            pool.try_hydrate(7, 0, 0.0, 100.0),
+            HydrationDecision::Hydrated
+        );
+
+        // NaN must not demote after cooldown.
+        let unknown = pool.evaluate_demotion(7, 4_000, f32::NAN, 100.0);
+        assert_eq!(unknown, DemotionDecision::WithinHysteresis);
+        assert!(pool.contains(7));
+
+        // A later valid out-of-range measurement still demotes.
+        let valid = pool.evaluate_demotion(7, 4_000, 200.0, 100.0);
+        assert_eq!(valid, DemotionDecision::Demoted);
+        assert!(!pool.contains(7));
+    }
 }

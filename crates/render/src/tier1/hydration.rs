@@ -198,7 +198,8 @@ impl Tier2HydrationPool {
             entry.last_evaluated_at_ms = now_ms;
             return HydrationDecision::AlreadyHydrated;
         }
-        if distance_to_focus > focus_radius.max(0.0) {
+        // NaN/unknown distance cannot establish that the entity is in range.
+        if !distance_to_focus.is_finite() || distance_to_focus > focus_radius.max(0.0) {
             return HydrationDecision::OutsideFocusRadius;
         }
         if self.frame_hydrations >= TIER2_HYDRATION_BUDGET_PER_FRAME {
@@ -295,7 +296,9 @@ impl Tier2HydrationPool {
         }
 
         let demotion_radius = Self::demotion_radius(focus_radius);
-        if distance_to_focus <= demotion_radius {
+        // NaN/unknown distance cannot establish that the entity is outside the
+        // hysteresis radius; keep it hydrated until a valid measurement arrives.
+        if !distance_to_focus.is_finite() || distance_to_focus <= demotion_radius {
             // Still inside hysteresis band (or inside focus). Refresh evaluation time.
             if let Some(entry) = self.entries.get_mut(&entity) {
                 entry.last_evaluated_at_ms = now_ms;

@@ -2,12 +2,13 @@
 //
 // - @workgroup_size(64,1,1): one invocation per Tier 1 entity lane.
 // - Branchless kinematics: motion integration uses select()/arithmetic only.
-// - Spillback: entities crossing the tile boundary are counted via a
-//   workgroup shared-memory reduction, then a single global atomicAdd per
-//   workgroup publishes the spill count to the indirect draw args.
-// - Output: DrawIndexedIndirectArgs.instance_count is bumped by spill count
-//   (portal crossings) so the host can render/debug spilled entities without
-//   a CPU readback in the hot path.
+// - Spillback: entities whose integrated position is outside their tile are
+//   counted via a workgroup shared-memory reduction, then a single global
+//   atomicAdd per workgroup publishes the out-of-bounds count to spill_counter.
+// - Output: spill_counter.value is the sole output. The indirect args binding
+//   is reserved for a future GPU-side draw count; this shader never writes
+//   DrawIndexedIndirectArgs.instance_count, so indirect draws are not enabled
+//   by this dispatch.
 
 struct KinematicEntity {
     // world position.xy, velocity.xy
@@ -49,11 +50,10 @@ var<workgroup> spill_flags: array<u32, 64>;
 
 fn clamp_speed(v: vec2<f32>, max_speed: f32) -> vec2<f32> {
     let speed = length(v);
-    // Branchless clamp: when speed <= max or speed == 0, keep v; otherwise scale.
-    let safe_speed = max(speed, 0.000001);
-    let scale = min(max_speed / safe_speed, 1.0);
-    let use_scale = select(0.0, 1.0, speed > max_speed);
-    return mix(v, v * scale, use_scale);
+    // Scale by the real speed so an over-limit velocity lands exactly on the
+    // limit, including speeds below the old 1e-6 floor. Zero speed is kept.
+    let scale = select(1.0, max_speed / max(speed, 1e-20), speed > max_speed);
+    return v * scale;
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -88,7 +88,8 @@ fn main(
             integrated_pos.x >= min_xy.x && integrated_pos.x < max_xy.x &&
             integrated_pos.y >= min_xy.y && integrated_pos.y < max_xy.y;
 
-        // Branchless spill decision: 1 when active and outside tile, else 0.
+        // Out-of-bounds count (not new crossings): a stationary entity outside
+        // its tile is counted on every dispatch until the host reassigns it.
         spilled = select(0u, 1u, !inside);
 
         // Keep entity state deterministic; spilled entities keep integrated pos
@@ -118,10 +119,8 @@ fn main(
         // Single global atomicAdd per workgroup (portal spillback publish).
         if (wg_spill > 0u) {
             let _old = atomicAdd(&spill_counter.value, wg_spill);
-            // Also publish to indirect instance_count for downstream draw/debug.
-            // Note: instance_count is a plain u32 in the indirect args buffer;
-            // the spill_counter is the authoritative atomic total. The host
-            // reconciles instance_count from spill_counter after readback.
+            // No indirect draw is performed here: spill_counter.value is the
+            // only output until a host/GPU path supplies a real draw count.
         }
     }
 }

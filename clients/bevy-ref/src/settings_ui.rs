@@ -34,11 +34,12 @@
 //! responsibility of `GameUiPlugin`, matching the other HUD modules.
 
 use bevy::prelude::*;
-use bevy_egui::{egui, EguiContexts, EguiPrimaryContextPass};
+use bevy_egui::input::EguiWantsInput;
+use bevy_egui::{EguiContexts, EguiPrimaryContextPass, egui};
 use serde::{
+    Deserialize, Serialize,
     de::{self, Deserializer},
     ser::Serializer,
-    Deserialize, Serialize,
 };
 
 /// Canonical persisted GPU backend preference, re-exported for API compatibility.
@@ -46,9 +47,9 @@ pub use crate::graphics_settings::BackendPref as RenderEngine;
 use crate::live_stream::ServerBridge;
 use crate::ui_theme;
 #[cfg(feature = "audio")]
-use bevy_kira_audio::prelude::AudioChannel;
-#[cfg(feature = "audio")]
 use bevy_kira_audio::AudioControl;
+#[cfg(feature = "audio")]
+use bevy_kira_audio::prelude::AudioChannel;
 
 const SETTINGS_PATH: &str = "settings.ron";
 
@@ -1294,15 +1295,30 @@ fn open_settings_for_autoshot(
 // Systems
 // ---------------------------------------------------------------------------
 
+fn settings_shortcuts_allowed(egui_owns_keyboard: bool) -> bool {
+    !egui_owns_keyboard
+}
+
 fn toggle_settings_panel(
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut settings: ResMut<GameSettings>,
+    egui_wants_keyboard: Option<Res<EguiWantsInput>>,
 ) {
-    if settings.action_just_pressed(ACTION_TOGGLE_SETTINGS, &keys, &mouse_buttons) {
+    // Do not let the settings search filter's keystrokes reach game shortcuts.
+    let egui_owns_keyboard = egui_wants_keyboard
+        .as_ref()
+        .is_some_and(|wants| wants.wants_any_keyboard_input());
+    let shortcuts_allowed = settings_shortcuts_allowed(egui_owns_keyboard);
+    if shortcuts_allowed
+        && settings.action_just_pressed(ACTION_TOGGLE_SETTINGS, &keys, &mouse_buttons)
+    {
         settings.open = !settings.open;
     }
-    if settings.open && settings.action_just_pressed(ACTION_CLOSE_PANEL, &keys, &mouse_buttons) {
+    if settings.open
+        && shortcuts_allowed
+        && settings.action_just_pressed(ACTION_CLOSE_PANEL, &keys, &mouse_buttons)
+    {
         settings.open = false;
         settings.save();
     }
@@ -1396,8 +1412,9 @@ fn draw_settings_panel(
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            ui_theme::liquid_glass_frame(egui::Margin::same(18), ui_theme::RADIUS_PANEL)
-                .show(ui, |ui| {
+            ui_theme::liquid_glass_frame(egui::Margin::same(18), ui_theme::RADIUS_PANEL).show(
+                ui,
+                |ui| {
                     ui.set_min_size(egui::vec2(shell_w, shell_h));
                     ui.set_max_size(egui::vec2(shell_w, shell_h));
 
@@ -1409,27 +1426,24 @@ fn draw_settings_panel(
                                 .color(ui_theme::KC_ACCENT)
                                 .strong(),
                         );
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if !search_query.is_empty()
-                                    && ui_theme::pill_button(
-                                        ui,
-                                        "Clear",
-                                        ui_theme::PillVariant::Ghost,
-                                        egui::vec2(56.0, 28.0),
-                                    )
-                                    .clicked()
-                                {
-                                    search_query.clear();
-                                }
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut *search_query)
-                                        .desired_width(220.0)
-                                        .hint_text("Filter settings..."),
-                                );
-                            },
-                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !search_query.is_empty()
+                                && ui_theme::pill_button(
+                                    ui,
+                                    "Clear",
+                                    ui_theme::PillVariant::Ghost,
+                                    egui::vec2(56.0, 28.0),
+                                )
+                                .clicked()
+                            {
+                                search_query.clear();
+                            }
+                            ui.add(
+                                egui::TextEdit::singleline(&mut *search_query)
+                                    .desired_width(220.0)
+                                    .hint_text("Filter settings..."),
+                            );
+                        });
                     });
                     ui.add_space(6.0);
                     ui_theme::hairline(ui);
@@ -1479,7 +1493,8 @@ fn draw_settings_panel(
                     ui_theme::hairline(ui);
                     ui.add_space(8.0);
                     draw_footer(ui, &mut settings, &mut dirty, &mut open);
-                });
+                },
+            );
         });
 
     if !open {
@@ -1505,11 +1520,7 @@ fn draw_settings_panel(
     }
 }
 
-fn draw_settings_tabs(
-    ui: &mut egui::Ui,
-    active_tab: &mut SettingsTab,
-    filter: &str,
-) -> bool {
+fn draw_settings_tabs(ui: &mut egui::Ui, active_tab: &mut SettingsTab, filter: &str) -> bool {
     let mut changed = false;
     let needle = filter.to_ascii_lowercase();
     for tab in SettingsTab::ALL {
@@ -1518,8 +1529,7 @@ fn draw_settings_tabs(
             continue;
         }
         let selected = *active_tab == tab;
-        if ui_theme::tab_rail_item(ui, ("settings_tab", label), "", label, None, selected)
-            .clicked()
+        if ui_theme::tab_rail_item(ui, ("settings_tab", label), "", label, None, selected).clicked()
         {
             *active_tab = tab;
             changed = true;
@@ -1547,12 +1557,7 @@ fn draw_settings_page(
     };
 }
 
-fn draw_footer(
-    ui: &mut egui::Ui,
-    settings: &mut GameSettings,
-    dirty: &mut bool,
-    open: &mut bool,
-) {
+fn draw_footer(ui: &mut egui::Ui, settings: &mut GameSettings, dirty: &mut bool, open: &mut bool) {
     ui.horizontal(|ui| {
         if ui_theme::pill_button(
             ui,
@@ -2400,6 +2405,12 @@ mod tests {
         assert_eq!(g.quality, QualityPreset::Custom);
         assert_eq!(g.resolution_scale, backup.resolution_scale);
         assert_eq!(g.shadow_quality, backup.shadow_quality);
+    }
+
+    #[test]
+    fn settings_shortcuts_respect_egui_keyboard_focus() {
+        assert!(settings_shortcuts_allowed(false));
+        assert!(!settings_shortcuts_allowed(true));
     }
 
     #[test]

@@ -11,15 +11,15 @@ use crate::menus::GameUiMode;
 use crate::tool_categories::ActiveSubTool;
 use crate::ui_theme::{CHIP_FILL, NEON_HI};
 use bevy::prelude::*;
-use bevy_egui::{egui, EguiContexts, EguiPlugin, EguiPrimaryContextPass};
+use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
 
 use civ_protocol_3d::{CivilianNeeds3d, CivilianStateEntry};
 
 use crate::game_laws::GameLawsOpen;
 use crate::live_pick::LiveSelection;
 use crate::settings_ui::{
-    GameSettings, KeyBinding, ACTION_CYCLE_SIM_SPEED, ACTION_SPEED_10X, ACTION_SPEED_1X,
-    ACTION_SPEED_2X, ACTION_SPEED_5X,
+    ACTION_CYCLE_SIM_SPEED, ACTION_SPEED_1X, ACTION_SPEED_2X, ACTION_SPEED_5X, ACTION_SPEED_10X,
+    GameSettings, KeyBinding,
 };
 use crate::spawn_tools::{ActiveTool, BuildingSpawnKind, SpawnTool};
 use crate::{AttachMode, LiveEntityKind, SelectedLiveEntity};
@@ -406,6 +406,12 @@ impl Plugin for GameUiPlugin {
             // HUD comes back).
             .add_systems(
                 EguiPrimaryContextPass,
+                // Apply the reusable once-per-context theme gate before any panel
+                // draws, so unstyled text/chrome cannot flash on the first frame.
+                crate::ui_theme::ensure_theme_system,
+            )
+            .add_systems(
+                EguiPrimaryContextPass,
                 // apply_keycap_theme MUST run first: it sets the global egui
                 // apply_keycap_theme MUST run first: it sets the global egui
                 // Style/Visuals (Keycap Palette + holocron chrome) before any
@@ -416,7 +422,9 @@ impl Plugin for GameUiPlugin {
                 // via add_systems(Startup, …) below) — re-applying every frame
                 // causes a "broken lightbulb" flicker between text rendering and
                 // the panel chrome texture paint.
-                (load_tool_icons, load_hud_panel, draw_game_ui).chain().run_if(in_state(crate::menus::AppState::Playing)),
+                (load_tool_icons, load_hud_panel, draw_game_ui)
+                    .chain()
+                    .run_if(in_state(crate::menus::AppState::Playing)),
             );
 
         // Apply the keycap theme exactly once at Startup so per-frame theme

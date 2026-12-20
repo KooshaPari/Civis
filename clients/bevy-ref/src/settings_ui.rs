@@ -1520,12 +1520,19 @@ fn draw_settings_panel(
     }
 }
 
+/// A tab remains visible in the nav rail when it matches the filter or when
+/// it is the active tab. Pinning the active tab prevents its page from rendering
+/// while its rail entry has been filtered away.
+fn settings_tab_visible(label: &str, is_active: bool, filter: &str) -> bool {
+    let needle = filter.trim().to_ascii_lowercase();
+    is_active || needle.is_empty() || label.to_ascii_lowercase().contains(&needle)
+}
+
 fn draw_settings_tabs(ui: &mut egui::Ui, active_tab: &mut SettingsTab, filter: &str) -> bool {
     let mut changed = false;
-    let needle = filter.to_ascii_lowercase();
     for tab in SettingsTab::ALL {
         let label = tab.label();
-        if !needle.is_empty() && !label.to_ascii_lowercase().contains(&needle) {
+        if !settings_tab_visible(label, *active_tab == tab, filter) {
             continue;
         }
         let selected = *active_tab == tab;
@@ -2405,6 +2412,14 @@ mod tests {
         assert_eq!(g.quality, QualityPreset::Custom);
         assert_eq!(g.resolution_scale, backup.resolution_scale);
         assert_eq!(g.shadow_quality, backup.shadow_quality);
+    }
+
+    #[test]
+    fn settings_tab_visible_pins_active_tab_under_filter() {
+        assert!(settings_tab_visible("Graphics", false, ""));
+        assert!(settings_tab_visible("Audio", false, " aud "));
+        assert!(!settings_tab_visible("Network", false, "aud"));
+        assert!(settings_tab_visible("Network", true, "aud"));
     }
 
     #[test]

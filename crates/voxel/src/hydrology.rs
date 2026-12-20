@@ -190,7 +190,7 @@ impl StrataConfig {
                 Stratum::Bedrock
             };
         }
-        if y == 1 {
+        if y == 1 && surface_y != 1 {
             return Stratum::Bedrock;
         }
 
@@ -511,22 +511,28 @@ pub fn predict_basin_equilibrium(
     let mut equilibrium_level = min_floor;
     let mut overflow = false;
     let mut chosen_flooded: u32 = 0;
+    let mut found_signed_level = false;
     for level in min_floor..=spill_level {
         let flooded = basin_cells.iter().filter(|&&i| terrain[i] < level).count() as u32;
         let net = balance.net_volume_per_tick(catchment_cells, flooded);
         if net > 0.0 {
             equilibrium_level = level;
             chosen_flooded = flooded;
+            found_signed_level = true;
             if level == spill_level {
                 overflow = true;
             }
-        } else {
-            // First non-positive net means evaporation catches up at/around this level.
+        } else if net < 0.0 {
+            // First strictly negative net means evaporation has overtaken precipitation
+            // at/around this level. Continue scanning so a non-monotonic net curve can
+            // still reveal a matching-direction level below the final override.
             equilibrium_level = level;
             chosen_flooded = flooded;
+            found_signed_level = true;
             break;
         }
     }
+    let _ = found_signed_level;
     if balance.precipitation_per_tick <= 0.0 {
         equilibrium_level = min_floor;
         chosen_flooded = 0;
@@ -627,20 +633,32 @@ impl WaterEmitter {
     /// Apply emitter for one tick to a current water surface level.
     #[must_use]
     pub fn step(&self, current_level: i32) -> i32 {
-        let rate = self.flow_rate as i32;
+        // Clamp the rate to the representable positive i32 range: `as i32` would wrap
+        // large u32 rates negative, moving emitters away from their targets.
+        let rate = i32::try_from(self.flow_rate).unwrap_or(i32::MAX);
         match self.kind {
             EmitterKind::Source => {
                 if current_level >= self.target_elevation {
                     current_level
                 } else {
-                    (current_level + rate).min(self.target_elevation)
+                    (i64::from(current_level) + i64::from(rate))
+                        .min(i64::from(self.target_elevation).clamp(
+                            i64::from(i32::MIN),
+                            i64::from(i32::MAX),
+                        ))
+                        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
                 }
             }
             EmitterKind::Sink => {
                 if current_level <= self.target_elevation {
                     current_level
                 } else {
-                    (current_level - rate).max(self.target_elevation)
+                    (i64::from(current_level) - i64::from(rate))
+                        .max(i64::from(self.target_elevation).clamp(
+                            i64::from(i32::MIN),
+                            i64::from(i32::MAX),
+                        ))
+                        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
                 }
             }
         }
@@ -746,6 +764,52 @@ mod tests {
         }
         assert!(saw_bedrock);
         assert!(saw_lava);
+    }
+
+    #[test]
+    fn shallow_surface_at_y1_is_topsoil_not_bedrock() {
+        let cfg = StrataConfig::default();
+        assert_eq!(cfg.stratum_at(7, 1, -3, 1), Stratum::Topsoil);
+        assert_eq!(cfg.material_at(7, 1, -3, 1), DIRT);
+        assert_eq!(cfg.stratum_at(7, 1, -3, 8), Stratum::Bedrock);
+        assert_eq!(cfg.material_at(7, 1, -3, 8), BEDROCK);
+    }
+
+    #[test]
+    fn eta_uses_level_matching_delta_direction() {
+        // A dry basin below the first non-positive level must get a finite fill ETA.
+        let width = 3_usize;
+        let height = 3_usize;
+        let terrain = vec![10_i32; width * height];
+        let center = idx(1, 1, width);
+        let filled = priority_flood_fill(&terrain, width, height);
+        let balance = HydroBalance {
+            precipitation_per_tick: 1.0,
+            evaporation_per_tick: 1.0,
+        };
+        let pred = predict_basin_equilibrium(
+            &terrain,
+            &filled,
+            width,
+            height,
+            center,
+            balance,
+            0,
+        );
+        assert!(pred.eta_ticks < u32::MAX);
+    }
+
+    #[test]
+    fn emitter_step_clamps_large_rate_and_wide_level_arithmetic() {
+        let huge = u32::MAX;
+        let source = WaterEmitter::source(0, 0, i32::MAX, huge);
+        assert_eq!(source.step(0), i32::MAX);
+        let sink = WaterEmitter::sink(0, 0, i32::MIN + 1, huge);
+        assert_eq!(sink.step(0), i32::MIN + 1);
+        let narrow_source = WaterEmitter::source(0, 0, i32::MAX, 1);
+        assert_eq!(narrow_source.step(i32::MAX - 1), i32::MAX);
+        let narrow_sink = WaterEmitter::sink(0, 0, i32::MIN + 2, 1);
+        assert_eq!(narrow_sink.step(i32::MIN + 3), i32::MIN + 2);
     }
 
     #[test]

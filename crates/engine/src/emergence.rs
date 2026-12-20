@@ -2671,4 +2671,31 @@ mod emergence_emergent_functions_tests {
         );
         assert!(baseline.agent_entity_linear_scan_count.get() > 0);
     }
+    #[test]
+    fn agent_id_index_preserves_first_spawn_on_duplicate_ids() {
+        // Two civilians sharing id=42 must resolve to the first-spawned entity.
+        // rebuild_agent_id_index must mirror the old linear scan first-match
+        // semantics: for duplicate ids, the first entity iterated wins.
+        let mut sim = Simulation::with_seed(4242);
+        let existing: Vec<_> = sim.world.query::<()>().iter().map(|(e, _)| e).collect();
+        for entity in existing {
+            let _ = sim.world.despawn(entity);
+        }
+        let first = sim.world.spawn((Civilian {
+            id: 42,
+            alignment: Alignment::None,
+            age: 30,
+        },));
+        let _second = sim.world.spawn((Civilian {
+            id: 42,
+            alignment: Alignment::None,
+            age: 31,
+        },));
+        sim.rebuild_agent_id_index();
+        assert_eq!(
+            sim.agent_entity(42),
+            Some(first),
+            "duplicate id must resolve to the first spawned entity"
+        );
+    }
 }

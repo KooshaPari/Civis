@@ -801,7 +801,7 @@ pub struct Simulation {
     last_settlement_ids: Vec<u64>,
     research_cache: ResearchCache,
     /// Persistent O(1) index from `AgentCivilian.id` to `hecs::Entity` (PERF_OPT_SPEC_2).
-    pub(crate) agent_id_to_entity: std::collections::HashMap<u64, Entity>,
+    agent_id_to_entity: std::collections::HashMap<u64, Entity>,
     #[cfg(test)]
     pub(crate) force_agent_entity_linear_scan: bool,
     #[cfg(test)]
@@ -2196,7 +2196,10 @@ impl Simulation {
     pub(crate) fn rebuild_agent_id_index(&mut self) {
         self.agent_id_to_entity.clear();
         for (entity, civilian) in self.world.query::<&AgentCivilian>().iter() {
-            self.agent_id_to_entity.insert(civilian.id, entity);
+            // Linear scan returned the first matching entity. Keep that
+            // selection when ids collide so the O(1) path cannot change which
+            // agent an id resolves to.
+            self.agent_id_to_entity.entry(civilian.id).or_insert(entity);
         }
     }
 

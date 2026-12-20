@@ -827,31 +827,44 @@ impl OsmHeightmapSource {
             .filter(|&v| v > 0)
             .ok_or_else(|| "Invalid PGM maxval.".to_string())?;
 
-        let mut elevations = Vec::with_capacity(w * h);
+        if w < 2 || h < 2 {
+            return Err("PGM dimensions must be at least 2x2.".to_string());
+        }
+        let cell_count = w
+            .checked_mul(h)
+            .ok_or_else(|| "PGM dimensions overflow.".to_string())?;
+        let mut elevations = Vec::with_capacity(cell_count);
         if magic == "P2" {
-            for _ in 0..(w * h) {
+            for _ in 0..cell_count {
                 let val: f32 = next_token(bytes, &mut idx)
                     .and_then(|s| s.parse().ok())
                     .ok_or_else(|| "Truncated ASCII PGM data.".to_string())?;
                 elevations.push((val / maxval as f32).clamp(0.0, 1.0));
             }
         } else {
-            if idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            // next_token leaves idx at the header delimiter. PGM specifies one
+            // whitespace byte after the header; a CRLF header leaves CR here and
+            // must skip both bytes, otherwise LF becomes the first pixel.
+            if idx < bytes.len() && bytes[idx] == b'\r' && bytes.get(idx + 1) == Some(&b'\n') {
+                idx += 2;
+            } else if idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
                 idx += 1;
             }
-            let expected_bytes = if maxval > 255 { w * h * 2 } else { w * h };
+            let expected_bytes = cell_count
+                .checked_mul(if maxval > 255 { 2 } else { 1 })
+                .ok_or_else(|| "PGM payload size overflow.".to_string())?;
             if bytes.len().saturating_sub(idx) < expected_bytes {
                 return Err("Truncated binary PGM payload.".to_string());
             }
             if maxval > 255 {
-                for i in 0..(w * h) {
+                for i in 0..cell_count {
                     let hi = u16::from(bytes[idx + i * 2]);
                     let lo = u16::from(bytes[idx + i * 2 + 1]);
                     let val = f32::from((hi << 8) | lo);
                     elevations.push((val / maxval as f32).clamp(0.0, 1.0));
                 }
             } else {
-                for i in 0..(w * h) {
+                for i in 0..cell_count {
                     elevations.push((f32::from(bytes[idx + i]) / maxval as f32).clamp(0.0, 1.0));
                 }
             }
@@ -867,11 +880,20 @@ impl OsmHeightmapSource {
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            let vals: Vec<f32> = trimmed
+            let tokens: Vec<&str> = trimmed
                 .split(|c: char| c == ',' || c.is_whitespace())
                 .filter(|tok| !tok.is_empty())
-                .filter_map(|tok| tok.parse::<f32>().ok())
                 .collect();
+            let mut vals = Vec::with_capacity(tokens.len());
+            for tok in tokens {
+                let v: f32 = tok
+                    .parse()
+                    .map_err(|_| format!("Invalid heightmap cell '{tok}'."))?;
+                if !v.is_finite() {
+                    return Err(format!("Non-finite heightmap cell '{tok}'."));
+                }
+                vals.push(v);
+            }
             if !vals.is_empty() {
                 rows.push(vals);
             }
@@ -896,7 +918,10 @@ impl OsmHeightmapSource {
         }
         let needs_norm = min_v < 0.0 || max_v > 1.0;
         let span = (max_v - min_v).max(1e-5);
-        let mut elevations = Vec::with_capacity(width * height);
+        let cell_count = width
+            .checked_mul(height)
+            .ok_or_else(|| "Heightmap text grid dimensions overflow.".to_string())?;
+        let mut elevations = Vec::with_capacity(cell_count);
         for row in rows {
             for v in row {
                 let norm = if needs_norm {
@@ -1815,5 +1840,44 @@ mod tests {
         let f = generate_world_field(&spec, 64, Some(&osm), |_, _, _| {});
         assert!(f.summary.osm_loaded);
         assert!(f.summary.status_message.contains("real.pgm"));
+    }
+}
+
+#[cfg(test)]
+mod pr1652_tests {
+    use super::*;
+
+    #[test]
+    fn pgm_rejects_zero_dimensions_and_overflow_before_allocation() {
+        assert!(OsmHeightmapSource::from_pgm_bytes(b"P5\n0 2\n255\n", "bad.pgm").is_err());
+        assert!(OsmHeightmapSource::from_pgm_bytes(
+            b"P5\n4294967296 4294967296\n255\n",
+            "bad.pgm"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn pgm_rejects_truncated_payload_before_allocation() {
+        assert!(OsmHeightmapSource::from_pgm_bytes(b"P5\n2 2\n255\n\x00", "bad.pgm").is_err());
+    }
+
+    #[test]
+    fn pgm_p5_crlf_header_keeps_first_pixel() {
+        let osm = OsmHeightmapSource::from_pgm_bytes(
+            b"P5\r\n2 2\r\n255\r\n\x00\x40\x80\xff",
+            "crlf.pgm",
+        )
+        .expect("crlf pgm");
+        assert_eq!(osm.elevations.len(), 4);
+        assert!(osm.elevations[0].abs() < 1e-4, "first pixel must not be the LF byte");
+        assert!((osm.elevations[3] - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn text_grid_rejects_malformed_cell_instead_of_shifting_samples() {
+        let err = OsmHeightmapSource::from_text_grid("0 1\n2 bogus\n", "bad.txt")
+            .expect_err("malformed cell must fail");
+        assert!(err.contains("Invalid heightmap cell"), "{err}");
     }
 }

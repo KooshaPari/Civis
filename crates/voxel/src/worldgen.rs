@@ -688,7 +688,9 @@ impl WorldGen for HeightFieldGen {
                     self.base_voxel_m,
                     sea_level_voxels,
                 );
-                let max_ly = (height - base_y).clamp(-1, CHUNK_EDGE_I32 - 1);
+                let max_ly = height
+                    .saturating_sub(base_y)
+                    .clamp(-1, CHUNK_EDGE_I32 - 1);
                 if max_ly >= 0 {
                     for ly in 0..=(max_ly as usize) {
                         let idx = lx + ly * CHUNK_EDGE + lz * CHUNK_EDGE * CHUNK_EDGE;
@@ -698,5 +700,26 @@ impl WorldGen for HeightFieldGen {
             }
         }
         Chunk { voxels }
+    }
+}
+
+#[cfg(test)]
+mod pr1652_tests {
+    use super::*;
+    use crate::stream::WorldGen;
+
+    #[test]
+    fn extreme_chunk_origin_does_not_panic_or_wrap() {
+        let gen = HeightFieldGen {
+            seed: 7,
+            base_voxel_m: 1.0,
+            sea_level_m: 16.0,
+        };
+        let chunk = gen.generate(phenotype_voxel::ChunkCoord {
+            cx: 0,
+            cy: i32::MIN / CHUNK_EDGE_I32,
+            cz: 0,
+        });
+        assert_eq!(chunk.voxels.len(), CHUNK_VOXELS);
     }
 }

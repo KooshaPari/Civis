@@ -1731,6 +1731,7 @@ fn graphics_quality_preset_row(ui: &mut egui::Ui, g: &mut GraphicsSettings) -> b
                 (QualityPreset::Medium, "Medium"),
                 (QualityPreset::High, "High"),
                 (QualityPreset::Ultra, "Ultra"),
+                (QualityPreset::Custom, "Custom"),
             ],
         );
     });

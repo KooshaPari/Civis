@@ -228,9 +228,11 @@ impl<T> ReadbackRingState<T> {
     /// Cancels an in-flight readback, freeing its slot without a payload.
     ///
     /// Returns `true` when a reservation was released, `false` when the slot was
-    /// already idle or ready. Late completions for a cancelled request are
-    /// rejected by [`Self::mark_ready`] because the reservation identity
-    /// (`requested_frame`, `requested_at_ms`) is cleared on cancellation.
+    /// already idle or ready. Late completions are rejected by
+    /// [`Self::mark_ready_matching`], which checks the reservation identity
+    /// (`requested_frame`, `requested_at_ms`); [`Self::mark_ready`] performs no
+    /// token check. Callers must use `mark_ready_matching` when a completion may
+    /// arrive after cancellation and slot reuse.
     pub fn cancel(&mut self, slot: usize) -> bool {
         let Some(current) = self.slots.get_mut(slot) else {
             return false;

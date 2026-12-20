@@ -169,9 +169,16 @@ mod tests {
         let s0 = ring.try_schedule(1, 0).expect("slot 0");
         assert!(ring.cancel(s0));
 
-        let reused = ring.try_schedule(2, 500).expect("reuse slot");
+        // Fill slots 1 and 2 so the next schedule must wrap to cancelled slot 0.
+        let other1 = ring.try_schedule(98, 500).expect("slot 1");
+        let other2 = ring.try_schedule(99, 1000).expect("slot 2");
+        assert_ne!(other1, s0);
+        assert_ne!(other2, s0);
+        let reused = ring.try_schedule(2, 1500).expect("reuse cancelled slot 0");
+        assert_eq!(reused, s0, "cancelled slot 0 must be reused");
+
         // A stale completion for the cancelled (frame=1, t=0) reservation is
-        // rejected because the cancelled slot no longer holds that identity.
+        // rejected even though slot 0 is now in flight for a newer reservation.
         assert_eq!(
             ring.mark_ready_matching(s0, 1, 0, 111),
             Err(ReadbackRingError::SlotNotInFlight { slot: s0 })
@@ -179,7 +186,7 @@ mod tests {
         assert!(slot_is_in_flight(&ring.slots()[reused]));
 
         // The valid completion for the reused reservation is accepted.
-        ring.mark_ready_matching(reused, 2, 500, 222)
+        ring.mark_ready_matching(reused, 2, 1500, 222)
             .expect("valid completion");
         assert_eq!(ring.take_latest_ready().expect("ready").payload, 222);
     }
@@ -345,6 +352,10 @@ mod tests {
         );
         assert_eq!(
             pool.try_hydrate(2, 0, f32::INFINITY, 100.0),
+            HydrationDecision::OutsideFocusRadius
+        );
+        assert_eq!(
+            pool.try_hydrate(4, 0, -1.0, 100.0),
             HydrationDecision::OutsideFocusRadius
         );
         assert_eq!(pool.len(), 0);

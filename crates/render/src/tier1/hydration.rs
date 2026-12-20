@@ -198,8 +198,11 @@ impl Tier2HydrationPool {
             entry.last_evaluated_at_ms = now_ms;
             return HydrationDecision::AlreadyHydrated;
         }
-        // NaN/unknown distance cannot establish that the entity is in range.
-        if !distance_to_focus.is_finite() || distance_to_focus > focus_radius.max(0.0) {
+        // NaN/infinite/negative distance cannot establish that the entity is in range.
+        if !distance_to_focus.is_finite()
+            || distance_to_focus < 0.0
+            || distance_to_focus > focus_radius.max(0.0)
+        {
             return HydrationDecision::OutsideFocusRadius;
         }
         if self.frame_hydrations >= TIER2_HYDRATION_BUDGET_PER_FRAME {

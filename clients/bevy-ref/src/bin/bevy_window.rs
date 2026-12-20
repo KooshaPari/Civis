@@ -278,6 +278,8 @@ fn main() {
         .init_resource::<SaveListState>()
         .init_resource::<MainMenuSaves>()
         .init_resource::<MenuCommand>()
+        .init_resource::<civ_bevy_ref::material_brush_ui::SelectedMaterial>()
+        .init_resource::<civ_bevy_ref::material_brush_ui::MaterialPaintArmed>()
         .insert_resource(ScenePresentation::default())
         .insert_resource(DebugRender::default())
         .insert_resource(OrbitCamera::from_target(CameraTarget::default()))
@@ -288,6 +290,10 @@ fn main() {
     #[cfg(feature = "egui")]
     {
         app.add_systems(Update, update_mainmenu_saves);
+        app.add_systems(
+            Update,
+            civ_bevy_ref::material_brush_ui::sync_paint_armed_from_tool,
+        );
         app.add_systems(
             Update,
             (

@@ -1165,7 +1165,12 @@ pub fn apply_agent_stream_delta(
     Ok(AgentStream {
         header: AgentStreamHeader {
             tick: delta.header.tick,
-            agent_count: delta.header.agent_count,
+            agent_count: u32::try_from(entries.len()).map_err(|_| {
+                AgentStreamBinaryError::LengthMismatch {
+                    expected: entries.len() * AGENT_STREAM_ENTRY_LEN,
+                    actual: entries.len() * AGENT_STREAM_ENTRY_LEN,
+                }
+            })?,
             flags: AgentStreamFlags::full_snapshot(),
             origin: delta.header.origin,
         },
@@ -1974,6 +1979,11 @@ mod tests {
         assert_eq!(applied.header.tick, 11);
         assert_eq!(applied.header.origin, previous.header.origin);
         assert_eq!(applied.entries, current);
+        assert_eq!(
+            u64::from(applied.header.agent_count),
+            applied.entries.len() as u64,
+            "applied agent_count must equal entries.len()"
+        );
 
         // Unknown id is rejected.
         let unknown_id = vec![AgentStreamEntry {

@@ -175,10 +175,14 @@ impl Simulation {
                 sample.grid_y = grid_move.new_grid_y;
             }
             if let Some(unit) = units.get_mut(grid_move.unit_index) {
+                let coords_changed = unit.position.x != grid_move.new_grid_x
+                    || unit.position.y != grid_move.new_grid_y;
                 unit.position.x = grid_move.new_grid_x;
                 unit.position.y = grid_move.new_grid_y;
-                if let Some(flag) = changed.get_mut(grid_move.unit_index) {
-                    *flag = true;
+                if coords_changed {
+                    if let Some(flag) = changed.get_mut(grid_move.unit_index) {
+                        *flag = true;
+                    }
                 }
             }
         }

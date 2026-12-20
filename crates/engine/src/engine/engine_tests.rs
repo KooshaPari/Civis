@@ -4599,7 +4599,9 @@ mod nfr_p_04_tests {
         sim.world = hecs::World::new();
         sim.military_phase.movement.cadence_ticks = 0;
         sim.military_phase.war.cadence_ticks = 2; // no engagement on tick 1
-        let hp = Fixed::from_num(1);
+        // Default strength_damage_fixed is 50_000; keep enough hp to
+        // survive the hit so the write-back of reduced hp is observable.
+        let hp = Fixed::from_num(100_000);
         let unit = MilitaryUnit {
             unit_type: UnitType::Soldier,
             strength: hp,
@@ -4620,6 +4622,7 @@ mod nfr_p_04_tests {
         // Force an engagement on tick 2 by adding an in-range opponent.
         sim.state.tick = 2;
         sim.military_phase.war.cadence_ticks = 1;
+        sim.military_phase.war.engage_range_grid = 1;
         let opponent = MilitaryUnit {
             faction_id: 1,
             position: Position { x: 1, y: 0 },
@@ -4628,5 +4631,11 @@ mod nfr_p_04_tests {
         let _ = sim.world.spawn((opponent,));
         sim.phase_military();
         assert!(!sim.last_tick_engagements.is_empty());
+        let damaged = sim
+            .world
+            .query::<&MilitaryUnit>()
+            .iter()
+            .any(|(_, u)| u.hp < u.max_hp);
+        assert!(damaged, "in-range engagement must reduce a target's hp");
     }
 }

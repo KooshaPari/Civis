@@ -15,6 +15,8 @@
 
 use std::collections::BTreeMap;
 
+use thiserror::Error;
+
 /// WGSL compute shader: Tier 1 GPU-tile kinematics + portal spillback.
 ///
 /// Workgroup size is 64x1x1. The shader integrates velocity, applies a
@@ -49,21 +51,25 @@ pub const TIER2_DEMOTION_HYSTERESIS: f32 = 1.35;
 pub const TIER2_DEMOTION_COOLDOWN_MS: u64 = 3_000;
 
 /// Errors returned by readback ring operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ReadbackRingError {
     /// A readback was requested before the 2 Hz cadence interval elapsed.
+    #[error("readback cadence not elapsed; retry after {retry_after_ms} ms")]
     CadenceNotElapsed {
         /// Milliseconds remaining until the next cadence window.
         retry_after_ms: u64,
     },
     /// No slot is available for a new async request (all in flight).
+    #[error("no readback slot is available")]
     NoSlotAvailable,
     /// The referenced slot is not in flight.
+    #[error("readback slot {slot} is not in flight")]
     SlotNotInFlight {
         /// Slot index.
         slot: usize,
     },
     /// The referenced slot index is out of range.
+    #[error("invalid readback slot {slot}")]
     InvalidSlot {
         /// Slot index.
         slot: usize,
@@ -263,6 +269,50 @@ impl<T> ReadbackRingState<T> {
         self.last_scheduled_at_ms = Some(now_ms);
         self.scheduled_count += 1;
         Ok(slot)
+    }
+
+    /// Cancels an in-flight readback, freeing its slot without a payload.
+    ///
+    /// Returns `true` when a reservation was released, `false` when the slot was
+    /// already idle or ready. Late completions for a cancelled request are
+    /// rejected by [`Self::mark_ready`] because the reservation identity
+    /// (`requested_frame`, `requested_at_ms`) is cleared on cancellation.
+    pub fn cancel(&mut self, slot: usize) -> bool {
+        let Some(current) = self.slots.get_mut(slot) else {
+            return false;
+        };
+        if matches!(current, ReadbackSlot::InFlight { .. }) {
+            *current = ReadbackSlot::Idle;
+            if self.latest_ready_slot == Some(slot) {
+                self.latest_ready_slot = None;
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Records async completion for an in-flight slot whose reservation still
+    /// matches `requested_frame` / `requested_at_ms`.
+    pub fn mark_ready_matching(
+        &mut self,
+        slot: usize,
+        requested_frame: u64,
+        requested_at_ms: u64,
+        payload: T,
+    ) -> Result<(), ReadbackRingError> {
+        match self.slots.get(slot) {
+            Some(ReadbackSlot::InFlight {
+                requested_frame: frame,
+                requested_at_ms: at_ms,
+            }) if *frame == requested_frame && *at_ms == requested_at_ms => {
+                self.mark_ready(slot, payload)
+            }
+            Some(ReadbackSlot::InFlight { .. }) | Some(ReadbackSlot::Idle) => {
+                Err(ReadbackRingError::SlotNotInFlight { slot })
+            }
+            None => Err(ReadbackRingError::InvalidSlot { slot }),
+            Some(ReadbackSlot::Ready { .. }) => Err(ReadbackRingError::SlotNotInFlight { slot }),
+        }
     }
 
     /// Records async completion for an in-flight slot.
@@ -708,6 +758,8 @@ mod tests {
         assert!(TIER1_KINEMATICS_SPILLBACK_WGSL.contains("fn main("));
         assert!(TIER1_KINEMATICS_SPILLBACK_WGSL.contains("spill_counter"));
         assert!(TIER1_KINEMATICS_SPILLBACK_WGSL.contains("atomicAdd"));
+        assert!(TIER1_KINEMATICS_SPILLBACK_WGSL.contains("is_active"));
+        assert!(!TIER1_KINEMATICS_SPILLBACK_WGSL.contains("let active = "));
         assert_eq!(TIER1_WORKGROUP_SIZE, 64);
     }
 
@@ -786,6 +838,41 @@ mod tests {
         // s1 is free now; cadence allows schedule at 1500ms.
         let reused = ring.try_schedule(4, 1500).expect("reuse freed slot");
         assert_eq!(reused, 1);
+    }
+
+    #[test]
+    fn readback_ring_cancel_releases_reservation_without_payload() {
+        let mut ring: ReadbackRingState<u32> = ReadbackRingState::new();
+        let s0 = ring.try_schedule(1, 0).expect("slot 0");
+        assert!(ring.cancel(s0));
+        assert!(ring.slots()[s0].is_idle());
+        assert!(!ring.cancel(s0));
+
+        // The cancelled slot is idle; a later schedule can use any free slot.
+        let reused = ring.try_schedule(2, 500).expect("reuse cancelled slot");
+        assert!(ring.slots()[s0].is_idle() || reused == s0);
+        assert!(slot_is_in_flight(&ring.slots()[reused]));
+    }
+
+    #[test]
+    fn readback_ring_late_completion_is_rejected_after_cancellation() {
+        let mut ring: ReadbackRingState<u32> = ReadbackRingState::new();
+        let s0 = ring.try_schedule(1, 0).expect("slot 0");
+        assert!(ring.cancel(s0));
+
+        let reused = ring.try_schedule(2, 500).expect("reuse slot");
+        // A stale completion for the cancelled (frame=1, t=0) reservation is
+        // rejected because the cancelled slot no longer holds that identity.
+        assert_eq!(
+            ring.mark_ready_matching(s0, 1, 0, 111),
+            Err(ReadbackRingError::SlotNotInFlight { slot: s0 })
+        );
+        assert!(slot_is_in_flight(&ring.slots()[reused]));
+
+        // The valid completion for the reused reservation is accepted.
+        ring.mark_ready_matching(reused, 2, 500, 222)
+            .expect("valid completion");
+        assert_eq!(ring.take_latest_ready().expect("ready").payload, 222);
     }
 
     #[test]

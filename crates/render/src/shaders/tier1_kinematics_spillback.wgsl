@@ -64,7 +64,7 @@ fn main(
 ) {
     let idx = gid.x;
     let lane = lid.x;
-    let active = idx < params.entity_count;
+    let is_active = idx < params.entity_count;
 
     // Default lane contribution is zero (inactive lanes do not participate).
     var spilled: u32 = 0u;
@@ -72,7 +72,7 @@ fn main(
     next.pos_vel = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     next.tile = vec4<f32>(0.0, 0.0, 0.0, 0.0);
 
-    if (active) {
+    if (is_active) {
         let e = entities[idx];
         let pos = e.pos_vel.xy;
         let vel = e.pos_vel.zw;

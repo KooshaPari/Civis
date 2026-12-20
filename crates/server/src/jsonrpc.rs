@@ -841,7 +841,7 @@ pub fn snapshot_result_json(fields: &SnapshotFields) -> Value {
 
 /// Map ECS military units to spectator pins.
 pub fn military_pins_from_sim(sim: &civ_engine::Simulation) -> Vec<MilitaryPinSnapshot> {
-    use civ_engine::{grid_to_norm, spawn::military_pin_id, unit_type_label, MilitaryUnit};
+    use civ_engine::{MilitaryUnit, grid_to_norm, spawn::military_pin_id, unit_type_label};
     sim.world
         .query::<&MilitaryUnit>()
         .iter()
@@ -1156,6 +1156,26 @@ impl From<civ_engine::emergence_metrics::EmergenceSample> for EmergenceSampleFie
     }
 }
 
+/// Optional world-launch settings; absent fields use schema defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScenarioLaunchSettings {
+    pub world_style: usize,
+    pub world_size: usize,
+    pub civ_count: usize,
+    pub starting_era: usize,
+}
+
+impl Default for ScenarioLaunchSettings {
+    fn default() -> Self {
+        Self {
+            world_style: 0,
+            world_size: 1,
+            civ_count: 4,
+            starting_era: 1,
+        }
+    }
+}
+
 /// Side effect the WebSocket bridge must apply after building the wire response.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum DispatchEffect {
@@ -1185,6 +1205,8 @@ pub enum DispatchEffect {
         preset: String,
         /// RNG seed for this run.
         seed: u64,
+        /// Optional launch settings from the new-world screen.
+        settings: ScenarioLaunchSettings,
     },
     /// Update `Simulation::economy_policy` (`sim.set_policy`).
     SetPolicy {
@@ -1315,8 +1337,15 @@ pub fn encode_response(response: &JsonRpcResponse) -> String {
     })
 }
 
-/// Parse `sim.load_scenario` params: `{ "preset": String, "seed"?: u64 }`.
-pub fn parse_load_scenario_params(params: Option<&Value>) -> Result<(String, u64), JsonRpcError> {
+/// Parse `sim.load_scenario` params:
+/// `{ "preset": String, "seed"?: u64, "world_style"?: usize, "world_size"?: usize,
+///   "civ_count"?: usize, "starting_era"?: usize }`.
+///
+/// Launch settings are optional so older clients keep working; absent fields
+/// use [`ScenarioLaunchSettings::default`].
+pub fn parse_load_scenario_params(
+    params: Option<&Value>,
+) -> Result<(String, u64, ScenarioLaunchSettings), JsonRpcError> {
     let p = params.ok_or_else(|| JsonRpcError {
         code: error_code::INVALID_PARAMS,
         message: r#"Invalid params: expected object with "preset""#.to_owned(),
@@ -1337,7 +1366,73 @@ pub fn parse_load_scenario_params(params: Option<&Value>) -> Result<(String, u64
             .map(|d| d.as_secs())
             .unwrap_or(42)
     });
-    Ok((preset, seed))
+    let settings = ScenarioLaunchSettings {
+        world_style: optional_usize_or(p, "world_style", 0)?,
+        world_size: optional_usize_or(p, "world_size", 1)?,
+        civ_count: optional_usize_or(p, "civ_count", 4)?,
+        starting_era: optional_usize_or(p, "starting_era", 1)?,
+    };
+    Ok((preset, seed, settings))
+}
+
+/// Read an optional unsigned integer, rejecting malformed values and using
+/// `default` when the key is absent or explicitly null.
+fn optional_usize_or(p: &Value, key: &str, default: usize) -> Result<usize, JsonRpcError> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| JsonRpcError {
+                code: error_code::INVALID_PARAMS,
+                message: format!("Invalid params: expected unsigned integer \"{key}\""),
+                data: None,
+            }),
+    }
+}
+
+#[cfg(test)]
+mod load_scenario_settings_tests {
+    use super::{ScenarioLaunchSettings, parse_load_scenario_params};
+    use serde_json::json;
+
+    #[test]
+    fn absent_launch_settings_use_defaults() {
+        let (preset, seed, settings) =
+            parse_load_scenario_params(Some(&json!({"preset": "three-race-balanced", "seed": 7})))
+                .expect("minimal params still parse");
+        assert_eq!(preset, "three-race-balanced");
+        assert_eq!(seed, 7);
+        assert_eq!(settings, ScenarioLaunchSettings::default());
+    }
+
+    #[test]
+    fn explicit_launch_settings_are_preserved() {
+        let (_, _, settings) = parse_load_scenario_params(Some(&json!({
+            "preset": "three-race-balanced",
+            "seed": 7,
+            "world_style": 4,
+            "world_size": 2,
+            "civ_count": 9,
+            "starting_era": 5,
+        })))
+        .expect("full params parse");
+        assert_eq!(settings.world_style, 4);
+        assert_eq!(settings.world_size, 2);
+        assert_eq!(settings.civ_count, 9);
+        assert_eq!(settings.starting_era, 5);
+    }
+
+    #[test]
+    fn invalid_launch_setting_is_rejected() {
+        assert!(
+            parse_load_scenario_params(Some(&json!({
+                "preset": "three-race-balanced",
+                "civ_count": -1,
+            })))
+            .is_err()
+        );
+    }
 }
 
 /// Parse `sim.reset` `seed` param (optional; defaults to 0 when absent).
@@ -1646,12 +1741,24 @@ pub fn dispatch_request(req: JsonRpcRequest, ctx: DispatchContext) -> DispatchPl
             },
         },
         JsonRpcMethod::SimLoadScenario => match parse_load_scenario_params(req.params.as_ref()) {
-            Ok((preset, seed)) => DispatchPlan {
+            Ok((preset, seed, settings)) => DispatchPlan {
                 response: JsonRpcResponse::success(
                     req.id,
-                    serde_json::json!({ "preset": preset, "seed": seed, "tick": 0 }),
+                    serde_json::json!({
+                        "preset": preset,
+                        "seed": seed,
+                        "tick": 0,
+                        "world_style": settings.world_style,
+                        "world_size": settings.world_size,
+                        "civ_count": settings.civ_count,
+                        "starting_era": settings.starting_era,
+                    }),
                 ),
-                effect: DispatchEffect::LoadScenario { preset, seed },
+                effect: DispatchEffect::LoadScenario {
+                    preset,
+                    seed,
+                    settings,
+                },
             },
             Err(e) => DispatchPlan {
                 response: JsonRpcResponse::failure(req.id, e),
@@ -3668,10 +3775,12 @@ mod tests {
     fn snapshot_fields_from_sim_includes_spectator_pins() {
         let sim = civ_engine::Simulation::with_seed(7);
         let fields = snapshot_fields_from_sim(&sim, 1);
-        assert!(fields
-            .spectator
-            .as_ref()
-            .is_some_and(|s| !s.civ_pins.is_empty()));
+        assert!(
+            fields
+                .spectator
+                .as_ref()
+                .is_some_and(|s| !s.civ_pins.is_empty())
+        );
         let json = snapshot_result_json(&fields);
         assert!(json.get("civ_pins").and_then(|v| v.as_array()).is_some());
     }
@@ -3913,10 +4022,11 @@ mod tests {
             "expected spawned Knight pin as Vehicle"
         );
         let json = snapshot_result_json(&fields);
-        assert!(json
-            .get("military_units")
-            .and_then(|v| v.as_array())
-            .is_some());
+        assert!(
+            json.get("military_units")
+                .and_then(|v| v.as_array())
+                .is_some()
+        );
     }
 
     #[test]
@@ -3963,12 +4073,14 @@ mod tests {
             .get("institutions")
             .and_then(|v| v.as_array())
             .expect("institutions array");
-        assert!(rows
-            .iter()
-            .any(|r| r.get("kind").and_then(|k| k.as_str()) == Some("market")));
-        assert!(rows
-            .iter()
-            .any(|r| r.get("kind").and_then(|k| k.as_str()) == Some("treasury")));
+        assert!(
+            rows.iter()
+                .any(|r| r.get("kind").and_then(|k| k.as_str()) == Some("market"))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.get("kind").and_then(|k| k.as_str()) == Some("treasury"))
+        );
     }
 
     #[test]
@@ -4201,12 +4313,13 @@ mod tests {
                 "music_cues": {},
             }))
         );
-        assert!(plan
-            .response
-            .result
-            .as_ref()
-            .and_then(|v| v.get("hash_chain_root"))
-            .is_none());
+        assert!(
+            plan.response
+                .result
+                .as_ref()
+                .and_then(|v| v.get("hash_chain_root"))
+                .is_none()
+        );
     }
 
     #[test]
@@ -4903,10 +5016,12 @@ mod tests {
         // Linux/macOS absolute path.
         assert!(parse_replay_path(Some(&json!({"path":"/etc/passwd"}))).is_err());
         // Windows-style absolute paths with drive prefix.
-        assert!(parse_replay_path(Some(
-            &json!({"path":"C:\\Windows\\System32\\drivers\\etc\\hosts"})
-        ))
-        .is_err());
+        assert!(
+            parse_replay_path(Some(
+                &json!({"path":"C:\\Windows\\System32\\drivers\\etc\\hosts"})
+            ))
+            .is_err()
+        );
         // Backslash-leading UNC-style path is rejected.
         assert!(parse_replay_path(Some(&json!({"path":"\\\\server\\share\\file"}))).is_err());
         // Just the root.

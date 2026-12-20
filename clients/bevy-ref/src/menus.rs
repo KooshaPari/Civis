@@ -8,20 +8,20 @@ use crate::faction_hud::PlayerFactionId;
 use crate::game_ui::GameSpeed;
 use crate::gpu_features::GpuCapabilities;
 use crate::live_attach::LiveAttachBridge;
-use crate::live_stream::{clear_live_stream_scene_in_world, LiveStreamScene};
+use crate::live_stream::{LiveStreamScene, clear_live_stream_scene_in_world};
 use crate::outcome_overlay::{
-    begin_player_session, end_player_session, outcome_modal_visible, OutcomeEscapeBlock,
-    OutcomeOverlayState, OutcomeSessionGate,
+    OutcomeEscapeBlock, OutcomeOverlayState, OutcomeSessionGate, begin_player_session,
+    end_player_session, outcome_modal_visible,
 };
 use crate::save_load_ui::SaveLoadPanel;
-use crate::settings_ui::{GameSettings, KeyBinding, ACTION_PAUSE_SIM};
+use crate::settings_ui::{ACTION_PAUSE_SIM, GameSettings, KeyBinding};
 use crate::ui_theme::{CHIP_FILL, GLASS_FILL, KC_ACCENT};
 use bevy::app::AppExit;
 use bevy::prelude::*;
-use bevy_egui::{egui, EguiContexts, EguiPrimaryContextPass};
+use bevy_egui::{EguiContexts, EguiPrimaryContextPass, egui};
 use std::time::{Duration, Instant};
 
-const WORLDGEN_PRESETS: [&str; 4] = [
+pub(crate) const WORLDGEN_PRESETS: [&str; 4] = [
     "single-race-ardani",
     "three-race-balanced",
     "ardani-dominant",
@@ -255,18 +255,35 @@ pub fn in_playing(mode: Res<GameUiMode>) -> bool {
 pub struct WorldSetupParams {
     /// World seed selected for the current run.
     pub seed: u64,
-    /// Climate / scenario preset index into [`WORLDGEN_PRESETS`].
+    /// Demographic scenario preset index into [`WORLDGEN_PRESETS`].
+    /// Kept distinct from climate: the five climate values would wrap/alias
+    /// the four scenario presets (Frozen=2 loaded ardani-dominant, Diverse=4 wrapped).
+    pub scenario_index: usize,
+    /// Climate preset index shown on the worldgen backdrop (0..5).
     pub climate_preset: usize,
     /// Local player faction id (0 = Ardani, 1 = Velthari, 2 = Grundak).
     pub player_faction: u32,
+    /// World style index (`WorldEngineStyle::index`).
+    pub world_style: usize,
+    /// World size index (`WorldSizePreset::index`).
+    pub world_size: usize,
+    /// Number of civilizations selected in the new-world screen.
+    pub civ_count: usize,
+    /// Starting era index (`StartingEra::index`).
+    pub starting_era: usize,
 }
 
 impl Default for WorldSetupParams {
     fn default() -> Self {
         Self {
             seed: 0xC1F1_5EED_D3AD_BEEF,
+            scenario_index: 1,
             climate_preset: 0,
             player_faction: 0,
+            world_style: 0,
+            world_size: 0,
+            civ_count: 4,
+            starting_era: 1,
         }
     }
 }
@@ -549,11 +566,11 @@ pub fn consume_menu_commands(
             commands.insert_resource(PlayerFactionId(params.player_faction));
             if let Some(bridge) = bridge.as_ref() {
                 let preset = WORLDGEN_PRESETS
-                    .get(params.climate_preset % WORLDGEN_PRESETS.len())
+                    .get(params.scenario_index % WORLDGEN_PRESETS.len())
                     .copied()
                     .unwrap_or(WORLDGEN_PRESETS[0]);
                 bridge.client.suspend_world_stream();
-                boot.pending = Some(start_world_boot(&bridge.client, preset, params.seed));
+                boot.pending = Some(start_world_boot(&bridge.client, preset, &params));
             }
             if let (Some(mut gate), Some(mut overlay)) = (gate, overlay) {
                 begin_player_session(
@@ -1038,7 +1055,22 @@ fn draw_world_setup(
                         });
                         ui.add_space(10.0);
 
-                        ui.label(egui::RichText::new("Climate / scenario").color(DIM).small());
+                        ui.label(egui::RichText::new("Scenario").color(DIM).small());
+                        let scenario_label = WORLDGEN_PRESETS
+                            .get(params.scenario_index % WORLDGEN_PRESETS.len())
+                            .copied()
+                            .unwrap_or(WORLDGEN_PRESETS[0]);
+                        egui::ComboBox::from_id_salt("scenario_index_combo")
+                            .selected_text(scenario_label)
+                            .width(280.0)
+                            .show_ui(ui, |ui| {
+                                for (i, label) in WORLDGEN_PRESETS.iter().enumerate() {
+                                    ui.selectable_value(&mut params.scenario_index, i, *label);
+                                }
+                            });
+                        ui.add_space(10.0);
+
+                        ui.label(egui::RichText::new("Climate backdrop").color(DIM).small());
                         let climate_label = WORLDGEN_PRESETS
                             .get(params.climate_preset % WORLDGEN_PRESETS.len())
                             .copied()
@@ -1346,11 +1378,7 @@ fn era_banner(ui: &mut egui::Ui, banner: &EraBanner) {
 /// User-facing yes/no for read-only GPU capability flags.
 #[must_use]
 pub fn format_gpu_capability_flag(enabled: bool) -> &'static str {
-    if enabled {
-        "Yes"
-    } else {
-        "No"
-    }
+    if enabled { "Yes" } else { "No" }
 }
 
 /// Read-only settings labels for detected GPU capabilities (FR-CIV-BEVY-036).
@@ -1442,16 +1470,23 @@ fn live_stream_has_content(scene: &LiveStreamScene) -> bool {
 fn start_world_boot(
     client: &crate::ws_client::WsClient,
     preset: &str,
-    seed: u64,
+    params: &WorldSetupParams,
 ) -> crate::ws_client::RpcTicket {
-    let init_seed = if seed == 0 {
+    let init_seed = if params.seed == 0 {
         WORLDGEN_DEFAULT_SEED
     } else {
-        seed
+        params.seed
     };
     client.request_rpc(
         "sim.load_scenario",
-        serde_json::json!({ "preset": preset, "seed": init_seed }),
+        serde_json::json!({
+            "preset": preset,
+            "seed": init_seed,
+            "world_style": params.world_style,
+            "world_size": params.world_size,
+            "civ_count": params.civ_count,
+            "starting_era": params.starting_era,
+        }),
     )
 }
 
@@ -1462,11 +1497,20 @@ mod tests {
     #[test]
     fn world_boot_sends_one_scenario_request_without_reset() {
         let (client, requests) = crate::ws_client::WsClient::test_rpc_client();
-        let ticket = start_world_boot(&client, "three-race-balanced", 987);
+        let params = WorldSetupParams {
+            seed: 987,
+            ..WorldSetupParams::default()
+        };
+        let ticket = start_world_boot(&client, "three-race-balanced", &params);
         let request: serde_json::Value = serde_json::from_str(&requests.recv().unwrap()).unwrap();
         assert_eq!(request["id"].as_u64(), Some(ticket.id));
         assert_eq!(request["method"], "sim.load_scenario");
         assert_eq!(request["params"]["seed"], 987);
+        assert_eq!(request["params"]["preset"], "three-race-balanced");
+        assert_eq!(request["params"]["world_style"], params.world_style);
+        assert_eq!(request["params"]["world_size"], params.world_size);
+        assert_eq!(request["params"]["civ_count"], params.civ_count);
+        assert_eq!(request["params"]["starting_era"], params.starting_era);
         assert!(
             requests.try_recv().is_err(),
             "a second reset would discard the preset"

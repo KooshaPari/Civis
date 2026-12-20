@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::{Simulation, WorldState};
 use crate::gameplay::ScenarioObjective;
-use crate::policy::policy_from_kind;
 use crate::policy::PolicyInput;
+use crate::policy::policy_from_kind;
 
 /// Supported scenario schema version.
 pub const SCENARIO_SCHEMA_VERSION: u32 = 1;
@@ -337,8 +337,16 @@ impl Scenario {
     /// sizes. Use the existing Small world dimensions until that model exists;
     /// headless callers retain the lightweight `into_simulation` constructor.
     pub fn into_playable_simulation(self, rng_seed: u64) -> Simulation {
+        self.into_playable_simulation_with_dims(rng_seed, [96, 64, 96])
+    }
+
+    /// Playable scenario with caller-supplied voxel substrate dimensions.
+    ///
+    /// Kept separate from [`Self::into_playable_simulation`] so headless callers
+    /// retain the canonical Small world dimensions while client launch flows can
+    /// honour their selected world size.
+    pub fn into_playable_simulation_with_dims(self, rng_seed: u64, dims: [usize; 3]) -> Simulation {
         let mut sim = self.into_simulation(rng_seed);
-        let dims = [96, 64, 96];
         let generated = civ_voxel::worldgen::generate(dims, rng_seed);
         let mut voxel = sim.voxel_mut();
         for z in 0..dims[2] {

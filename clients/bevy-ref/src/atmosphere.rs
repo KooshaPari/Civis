@@ -1,7 +1,7 @@
 use bevy::prelude::*;
 use std::f32::consts::{PI, TAU};
 
-use crate::terrain::{lerp, WATER_LEVEL};
+use crate::terrain::{WATER_LEVEL, lerp};
 
 const DAY_LENGTH_SECONDS: f32 = 10.0 * 60.0;
 const STAR_COUNT: usize = 240;
@@ -193,10 +193,8 @@ pub fn update_lighting(
     mut star_query: Query<&mut Visibility, (With<StarField>, Without<MoonLight>)>,
 ) {
     let t = cycle.time_of_day;
-    let sun_angle = t * TAU - PI * 0.5;
-    let sun_dir = Vec3::new(sun_angle.cos(), sun_angle.sin(), 0.35).normalize();
+    let (sun_dir, daylight) = sun_direction_and_daylight(t);
     let moon_dir = -sun_dir;
-    let daylight = ((sun_dir.y + 0.15) / 1.15).clamp(0.0, 1.0);
     let sun_color = lerp_color(Color::srgb(1.0, 0.42, 0.18), Color::WHITE, daylight);
     let dusk_color = Color::srgb(0.85, 0.16, 0.12);
     let dawn_weight = smoothstep(0.0, 0.16, t) * (1.0 - smoothstep(0.34, 0.5, t));
@@ -213,7 +211,7 @@ pub fn update_lighting(
     clear_color.0 = blend_colors(sky, sky_day, daylight);
 
     if let Ok(mut sun_light) = sun_query.single_mut() {
-        sun_light.color = if daylight > 0.55 {
+        sun_light.color = if daylight > 0.999 {
             Color::WHITE.into()
         } else if dawn_weight > dusk_weight {
             sun_color.into()
@@ -222,11 +220,7 @@ pub fn update_lighting(
         } else {
             Color::srgb(0.4, 0.5, 0.8).into()
         };
-        sun_light.illuminance = if daylight > 0.1 {
-            15_000.0 * daylight.max(0.15)
-        } else {
-            200.0
-        };
+        sun_light.illuminance = noon_sun_illuminance(daylight);
     }
     if let Ok(mut sun_transform) = sun_transform_query.single_mut() {
         *sun_transform = Transform::from_rotation(Quat::from_rotation_arc(Vec3::NEG_Z, sun_dir));
@@ -250,6 +244,32 @@ pub fn update_lighting(
         } else {
             Visibility::Hidden
         };
+    }
+}
+
+/// Sun direction and daylight strength for a phase where `0.75` is solar noon.
+///
+/// `t=0.75` is the canonical noon phase used by `DayNightCycle::default` and
+/// `set_from_is_day`: sun elevation peaks there and is lowest at `t=0.25`.
+fn sun_direction_and_daylight(t: f32) -> (Vec3, f32) {
+    // cos(TAU * (t - 0.75)) peaks at t=0.75 and is -1 at t=0.25.
+    let elevation = (TAU * (t - 0.75)).cos();
+    let azimuth = TAU * (t - 0.75);
+    let horizontal = (1.0 - elevation * elevation).max(0.0).sqrt();
+    let sun_dir = Vec3::new(
+        azimuth.cos() * horizontal,
+        elevation,
+        azimuth.sin() * horizontal,
+    );
+    let daylight = ((sun_dir.y + 0.15) / 1.15).clamp(0.0, 1.0);
+    (sun_dir, daylight)
+}
+
+fn noon_sun_illuminance(daylight: f32) -> f32 {
+    if daylight > 0.1 {
+        15_000.0 * daylight.max(0.15)
+    } else {
+        200.0
     }
 }
 
@@ -290,5 +310,20 @@ mod tests {
     fn default_cycle_starts_at_daytime() {
         let cycle = DayNightCycle::default();
         assert!((cycle.time_of_day - 0.75).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn phase_075_is_solar_noon_with_full_daylight_and_sun_light() {
+        let (noon_dir, noon_daylight) = sun_direction_and_daylight(0.75);
+        let (night_dir, night_daylight) = sun_direction_and_daylight(0.25);
+        assert!(
+            noon_dir.y > 0.9,
+            "noon sun must be overhead, got {noon_dir:?}"
+        );
+        assert!(night_dir.y < -0.9, "night sun must be below horizon");
+        assert!((noon_daylight - 1.0).abs() < 1e-5);
+        assert!(night_daylight < 0.1);
+        assert_eq!(noon_sun_illuminance(noon_daylight), 15_000.0);
+        assert_eq!(noon_sun_illuminance(night_daylight), 200.0);
     }
 }

@@ -3,10 +3,10 @@ use bevy::prelude::*;
 
 #[cfg(feature = "egui")]
 use crate::settings_ui::{
-    GameSettings, KeyBinding, ACTION_CAMERA_LOWER, ACTION_CAMERA_MOVE_BACKWARD,
-    ACTION_CAMERA_MOVE_FORWARD, ACTION_CAMERA_MOVE_LEFT, ACTION_CAMERA_MOVE_RIGHT,
-    ACTION_CAMERA_ORBIT_LEFT, ACTION_CAMERA_ORBIT_RIGHT, ACTION_CAMERA_RAISE, ACTION_CAMERA_RESET,
-    ACTION_CAMERA_ROTATE, ACTION_CAMERA_ZOOM_IN, ACTION_CAMERA_ZOOM_OUT,
+    ACTION_CAMERA_LOWER, ACTION_CAMERA_MOVE_BACKWARD, ACTION_CAMERA_MOVE_FORWARD,
+    ACTION_CAMERA_MOVE_LEFT, ACTION_CAMERA_MOVE_RIGHT, ACTION_CAMERA_ORBIT_LEFT,
+    ACTION_CAMERA_ORBIT_RIGHT, ACTION_CAMERA_RAISE, ACTION_CAMERA_RESET, ACTION_CAMERA_ROTATE,
+    ACTION_CAMERA_ZOOM_IN, ACTION_CAMERA_ZOOM_OUT, GameSettings, KeyBinding,
 };
 
 const PAN_SPEED: f32 = 90.0;
@@ -18,9 +18,9 @@ const SCROLL_DISTANCE_PER_LINE: f32 = 15.0;
 const MIN_ORBIT_DISTANCE: f32 = 4.0;
 const MAX_ORBIT_DISTANCE: f32 = 800.0;
 /// Steepest top-down camera pitch (-85 degrees: eye high above target).
-const MIN_PITCH: f32 = -85.0 * std::f32::consts::PI / 180.0;
+pub const MIN_PITCH: f32 = -85.0 * std::f32::consts::PI / 180.0;
 /// Shallowest near-horizon grazing pitch (-12 degrees: keeps camera above ground).
-const MAX_PITCH: f32 = -12.0 * std::f32::consts::PI / 180.0;
+pub const MAX_PITCH: f32 = -12.0 * std::f32::consts::PI / 180.0;
 
 #[derive(Resource, Clone, Copy)]
 pub struct CameraRig {
@@ -79,6 +79,7 @@ pub fn camera_input(
     settings: Option<Res<GameSettings>>,
     mut egui_contexts: Query<&mut bevy_egui::EguiContext>,
     mut rig: ResMut<CameraRig>,
+    over_ui: Res<crate::spawn_tools::PointerOverUi>,
 ) {
     let (ui_wants_pointer, ui_wants_keyboard) = egui_capture_state(&mut egui_contexts);
     let binding_pressed = |action: &str, fallback: KeyCode| -> bool {
@@ -118,6 +119,12 @@ pub fn camera_input(
         zoom_out: binding_just_pressed(ACTION_CAMERA_ZOOM_OUT, KeyCode::Minus),
         reset: binding_just_pressed(ACTION_CAMERA_RESET, KeyCode::Home),
     };
+    let alt_held = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+    let orbit_owned = bindings.rotate
+        || (alt_held
+            && (mouse_buttons.pressed(MouseButton::Left)
+                || mouse_buttons.pressed(MouseButton::Middle)));
+    set_camera_gesture_owned(!ui_wants_pointer && !over_ui.0 && orbit_owned);
     apply_camera_input(
         time.delta_secs(),
         &keys,
@@ -154,6 +161,13 @@ pub fn camera_input(
         zoom_out: keys.just_pressed(KeyCode::Minus),
         reset: keys.just_pressed(KeyCode::Home),
     };
+    let alt_held = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+    set_camera_gesture_owned(
+        bindings.rotate
+            || (alt_held
+                && (mouse_buttons.pressed(MouseButton::Left)
+                    || mouse_buttons.pressed(MouseButton::Middle))),
+    );
     apply_camera_input(
         time.delta_secs(),
         &keys,
@@ -305,6 +319,22 @@ fn apply_camera_input(
     }
 }
 
+/// Shared input ownership flag for pointer-driven camera gestures.
+/// Editing tools check this before handling a left-drag so orbiting never paints.
+static CAMERA_GESTURE_OWNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// True while a pointer-driven camera orbit owns the left/middle drag.
+#[must_use]
+pub fn camera_gesture_owned() -> bool {
+    CAMERA_GESTURE_OWNED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[doc(hidden)]
+pub fn set_camera_gesture_owned(value: bool) {
+    CAMERA_GESTURE_OWNED.store(value, std::sync::atomic::Ordering::Release);
+}
+
 pub fn update_camera(
     mut query: Query<&mut Transform, (With<Camera3d>, Without<crate::minimap::MinimapCamera>)>,
     rig: Res<CameraRig>,
@@ -335,6 +365,7 @@ mod tests {
         app.insert_resource(ButtonInput::<MouseButton>::default());
         app.insert_resource(Time::<()>::default());
         app.insert_resource(CameraRig::default());
+        app.init_resource::<crate::spawn_tools::PointerOverUi>();
         app.add_message::<MouseMotion>();
         app.add_message::<MouseWheel>();
         #[cfg(feature = "egui")]

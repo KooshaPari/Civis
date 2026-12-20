@@ -7,14 +7,15 @@
 use std::f32::consts::TAU;
 
 use bevy::prelude::*;
-use bevy_egui::{egui, EguiContexts};
+use bevy_egui::{EguiContexts, egui};
 use civ_voxel::terrain_gen::{
-    generate_world_field, render_preview_rgba, ClimatePreset, CompositeSeed, GeneratedTerrainField,
-    StartingEra, UniverseTheme, WorldEngineStyle, WorldGenSpec, WorldSizePreset,
+    ClimatePreset, CompositeSeed, GeneratedTerrainField, StartingEra, UniverseTheme,
+    WorldEngineStyle, WorldGenSpec, WorldSizePreset, generate_world_field, render_preview_rgba,
 };
 
 use crate::menus::{
-    AppState, MainMenuCommand, MainMenuTitleAssets, MenuCommand, WorldGenBoot, WorldSetupParams,
+    AppState, MainMenuCommand, MainMenuTitleAssets, MenuCommand, WORLDGEN_PRESETS, WorldGenBoot,
+    WorldSetupParams,
 };
 use crate::ui_theme::{ACCENT, DIM, GLASS_FILL, KC_ACCENT, TEXT};
 
@@ -713,7 +714,14 @@ pub fn draw_new_world_screen(
                                 let composite = CompositeSeed::from_spec(&draft.spec);
                                 params.seed = composite.effective_seed();
                                 params.climate_preset = draft.spec.climate.index();
+                                params.scenario_index = (draft.spec.starting_era.index()
+                                    + draft.spec.world_style.index() * 2)
+                                    % WORLDGEN_PRESETS.len();
                                 params.player_faction = draft.spec.player_faction;
+                                params.world_style = draft.spec.world_style.index();
+                                params.world_size = draft.spec.world_size.index();
+                                params.civ_count = draft.spec.civ_count as usize;
+                                params.starting_era = draft.spec.starting_era.index();
                                 loading.reset();
                                 command.action = MainMenuCommand::ConfirmWorldSetup;
                             }

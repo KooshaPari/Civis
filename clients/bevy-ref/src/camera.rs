@@ -136,11 +136,14 @@ pub fn camera_input(
         lower: binding_pressed(ACTION_CAMERA_LOWER, KeyCode::KeyF),
         orbit_left: binding_pressed(ACTION_CAMERA_ORBIT_LEFT, KeyCode::KeyQ),
         orbit_right: binding_pressed(ACTION_CAMERA_ORBIT_RIGHT, KeyCode::KeyE),
-        rotate: settings
-            .as_ref()
-            .and_then(|s| s.key_for(ACTION_CAMERA_ROTATE))
-            .unwrap_or(KeyBinding::Mouse(MouseButton::Right))
-            .is_pressed(&keys, &mouse_buttons),
+        rotate: orbit_gesture(
+            settings
+                .as_ref()
+                .and_then(|s| s.key_for(ACTION_CAMERA_ROTATE))
+                .unwrap_or(KeyBinding::Mouse(MouseButton::Right)),
+            &keys,
+            &mouse_buttons,
+        ),
         zoom_in: binding_just_pressed(ACTION_CAMERA_ZOOM_IN, KeyCode::Equal),
         zoom_out: binding_just_pressed(ACTION_CAMERA_ZOOM_OUT, KeyCode::Minus),
         reset: binding_just_pressed(ACTION_CAMERA_RESET, KeyCode::Home),
@@ -866,6 +869,33 @@ mod tests {
             keys,
             mouse,
         ));
+    }
+
+    #[cfg(feature = "egui")]
+    #[test]
+    fn library_orbit_gesture_rejects_persisted_left_rotate_on_plain_left() {
+        use crate::settings_ui::{GameSettings, Keybind, ACTION_CAMERA_ROTATE};
+
+        // Build the exact binding resolution the library camera_input uses:
+        // persisted setting first, right-mouse fallback otherwise.
+        let mut settings = GameSettings::default();
+        settings.keybinds.push(Keybind {
+            action: ACTION_CAMERA_ROTATE.to_owned(),
+            binding: KeyBinding::Mouse(MouseButton::Left),
+        });
+        let binding = settings
+            .key_for(ACTION_CAMERA_ROTATE)
+            .unwrap_or(KeyBinding::Mouse(MouseButton::Right));
+
+        // No Alt held, plain left press: the library rotate query must stay
+        // disarmed even though the persisted Rotate binding is left mouse.
+        let mut mouse = ButtonInput::<MouseButton>::default();
+        mouse.press(MouseButton::Left);
+        let keys = ButtonInput::<KeyCode>::default();
+        assert!(
+            !orbit_gesture(binding, &keys, &mouse),
+            "library camera_input must not orbit on a plain left press"
+        );
     }
 
     #[cfg(feature = "egui")]

@@ -151,31 +151,35 @@ pub const BRUSH_RADIUS_MIN: f32 = 1.0;
 /// Maximum brush radius in voxels.
 pub const BRUSH_RADIUS_MAX: f32 = 16.0;
 
-/// Material-brush action mode (Replace / drop-from-sky / Erase).
+/// Material-brush action mode (Drop / Replace / Fill / Erase).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MaterialPaintMode {
-    /// Overwrite voxels in the brush footprint with the selected material.
+    /// Spawn material in a column above the target; CA carries it down (Powder Toy style).
     #[default]
-    Replace,
-    /// Spawn material in a column above the target; CA carries it down.
     AdditiveDrop,
-    /// Clear voxels in the footprint (write air/empty).
+    /// Overwrite voxels/biome in the brush footprint with the selected material.
+    Replace,
+    /// Fill depressions / level toward brush target for a "bucket/fill" feel.
+    Fill,
+    /// Clear voxels in the footprint (write air/empty) and reset biome.
     Erase,
 }
 
 impl MaterialPaintMode {
     /// All modes in UI order.
-    pub const ALL: [MaterialPaintMode; 3] = [
-        MaterialPaintMode::Replace,
+    pub const ALL: [MaterialPaintMode; 4] = [
         MaterialPaintMode::AdditiveDrop,
+        MaterialPaintMode::Replace,
+        MaterialPaintMode::Fill,
         MaterialPaintMode::Erase,
     ];
 
     /// Short label for the cluster combobox + radio rows.
     pub fn label(self) -> &'static str {
         match self {
+            MaterialPaintMode::AdditiveDrop => "Drop",
             MaterialPaintMode::Replace => "Replace",
-            MaterialPaintMode::AdditiveDrop => "Additive drop",
+            MaterialPaintMode::Fill => "Fill",
             MaterialPaintMode::Erase => "Erase",
         }
     }
@@ -212,7 +216,7 @@ impl Default for SelectedMaterial {
             .unwrap_or(WATER);
         Self {
             material,
-            mode: MaterialPaintMode::Replace,
+            mode: MaterialPaintMode::AdditiveDrop, // Powder Toy style default: Drop
             size: 4.0,
             strength: 1.0,
         }
@@ -899,65 +903,93 @@ fn paint_material_into_active_field(
         .get(selected.material)
         .map(|m| m.name.to_ascii_lowercase())
         .unwrap_or_default();
-    let new_mesh = crate::terrain::mutate_active_field_and_remesh(|field| {
-        let Some((cx, cz)) = field.world_to_cell(centre.x, centre.z) else {
-            return;
+    let is_water = mat_name.contains("water") || mat_name.contains("gas");
+
+    // Fast in-place dirty-rect update: no full mesh rebuild, no index rebuild.
+    for (mesh3d, kind) in &mut surface {
+        if kind.0 != crate::terrain::SandboxTerrainKind::Surface {
+            continue;
+        }
+        let Some(mesh) = meshes.get_mut(&mesh3d.0) else {
+            continue;
         };
-        let cell = field.world_size / (field.grid.saturating_sub(1).max(1) as f32);
-        let r_cells = (radius / cell).ceil().max(1.0) as i32;
-        for dz in -r_cells..=r_cells {
-            for dx in -r_cells..=r_cells {
-                let x = cx as i32 + dx;
-                let z = cz as i32 + dz;
-                if x < 0 || z < 0 || x >= field.grid as i32 || z >= field.grid as i32 {
-                    continue;
-                }
-                let (x, z) = (x as usize, z as usize);
-                let wx = x as f32 * cell - field.world_size * 0.5;
-                let wz = z as f32 * cell - field.world_size * 0.5;
-                let dist = ((wx - centre.x).powi(2) + (wz - centre.z).powi(2)).sqrt();
-                if dist > radius {
-                    continue;
-                }
-                if strength < 1.0 {
-                    let h = ((x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                        ^ (z as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
-                        ^ (selected.material.0 as u64).wrapping_mul(0x1656_67B1_9E37_79F9))
-                        >> 11;
-                    let p = (h as f32) / ((1u64 << 53) as f32);
-                    if p >= strength {
-                        continue;
-                    }
-                }
-                match mode {
-                    MaterialPaintMode::Erase => {
-                        field.set_biome(x, z, 0);
-                        field.add_height(x, z, -0.15 * strength);
-                    }
-                    MaterialPaintMode::Replace | MaterialPaintMode::AdditiveDrop => {
-                        field.set_biome(x, z, biome);
-                        let dh = if mat_name.contains("water") || mat_name.contains("gas") {
-                            -0.20
-                        } else if mat_name.contains("stone") || mat_name.contains("lava") {
-                            0.25
-                        } else if mat_name.contains("sand") || mat_name.contains("dirt") {
-                            0.12
-                        } else {
-                            0.0
-                        };
-                        if dh != 0.0 {
-                            field.add_height(x, z, dh * strength);
+        crate::terrain::mutate_active_field_dirty_rect(
+            centre.x,
+            centre.z,
+            radius,
+            mesh,
+            |field| {
+                let Some((cx, cz)) = field.world_to_cell(centre.x, centre.z) else {
+                    return;
+                };
+                let cell = field.world_size / (field.grid.saturating_sub(1).max(1) as f32);
+                let r_cells = (radius / cell).ceil().max(1.0) as i32;
+                let target_level = field.height_at(cx, cz);
+                for dz in -r_cells..=r_cells {
+                    for dx in -r_cells..=r_cells {
+                        let x = cx as i32 + dx;
+                        let z = cz as i32 + dz;
+                        if x < 0 || z < 0 || x >= field.grid as i32 || z >= field.grid as i32 {
+                            continue;
+                        }
+                        let (x, z) = (x as usize, z as usize);
+                        let wx = x as f32 * cell - field.world_size * 0.5;
+                        let wz = z as f32 * cell - field.world_size * 0.5;
+                        let dist = ((wx - centre.x).powi(2) + (wz - centre.z).powi(2)).sqrt();
+                        if dist > radius {
+                            continue;
+                        }
+                        let w = (1.0 - (dist / radius.max(0.001))).clamp(0.0, 1.0);
+                        if strength < 1.0 {
+                            let h = ((x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                ^ (z as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+                                ^ (selected.material.0 as u64).wrapping_mul(0x1656_67B1_9E37_79F9))
+                                >> 11;
+                            let p = (h as f32) / ((1u64 << 53) as f32);
+                            if p > strength {
+                                continue;
+                            }
+                        }
+                        match mode {
+                            MaterialPaintMode::Erase => {
+                                // Erase lowers and resets to Rock/Grassland (never DeepOcean 0).
+                                let reset = if field.height_at(x, z) > field.water_level + 1.0 {
+                                    5
+                                } else {
+                                    9
+                                };
+                                field.set_biome(x, z, reset);
+                                field.add_height(x, z, -1.2 * strength * w);
+                            }
+                            MaterialPaintMode::Replace => {
+                                // Replace tints biome without height change.
+                                field.set_biome(x, z, biome);
+                            }
+                            MaterialPaintMode::Fill => {
+                                // Fill levels depressions toward local target.
+                                let h = field.height_at(x, z);
+                                if h < target_level {
+                                    let dh = ((target_level - h) * 0.35 * w)
+                                        .clamp(0.0, 1.5 * strength);
+                                    field.add_height(x, z, dh);
+                                }
+                                field.set_biome(x, z, biome);
+                            }
+                            MaterialPaintMode::AdditiveDrop => {
+                                // Drop: piles +1.5m solids/powders, or carves/pools -1.2m Water (biome 1/11).
+                                if is_water {
+                                    field.set_biome(x, z, if w > 0.5 { 1 } else { 11 });
+                                    field.add_height(x, z, -1.2 * strength * w);
+                                } else {
+                                    field.set_biome(x, z, biome);
+                                    field.add_height(x, z, 1.5 * strength * w);
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
-    });
-    let handle = meshes.add(new_mesh);
-    for (mut mesh, kind) in &mut surface {
-        if kind.0 == crate::terrain::SandboxTerrainKind::Surface {
-            mesh.0 = handle.clone();
-        }
+            },
+        );
     }
 }
 

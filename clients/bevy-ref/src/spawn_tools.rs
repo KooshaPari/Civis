@@ -492,6 +492,7 @@ impl Plugin for SpawnToolsPlugin {
                 update_cursor_marker,
                 update_ghost_preview,
                 handle_spawn_tool_clicks,
+                update_road_draft,
                 resolve_selection_and_destruction,
                 apply_cursor_marker_visuals,
                 apply_ghost_preview_visuals,
@@ -898,7 +899,7 @@ fn handle_spawn_tool_clicks(
     active: Res<ActiveTool>,
     mut building_kind: ResMut<BuildingSpawnKind>,
     marker: Res<CursorMarker>,
-    mut tool_writers: (
+    tool_writers: (
         MessageWriter<SpawnCivilianRequest>,
         MessageWriter<SpawnBuildingRequest>,
         MessageWriter<SelectEntityRequest>,
@@ -910,8 +911,8 @@ fn handle_spawn_tool_clicks(
     mode: Option<Res<crate::AttachMode>>,
     #[cfg(feature = "egui")] brush: Option<Res<crate::material_brush_ui::SelectedMaterial>>,
     mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut meshes: Option<ResMut<Assets<Mesh>>>,
+    mut materials: Option<ResMut<Assets<StandardMaterial>>>,
 ) {
     let (mut spawn_civilian, mut spawn_building, mut select_entity, mut destroy_entity) =
         tool_writers;
@@ -1073,37 +1074,8 @@ fn handle_spawn_tool_clicks(
                 });
             }
         }
-        // Road tools start a drag-to-draw stroke.
-        SpawnTool::Road | SpawnTool::Trail | SpawnTool::Highway | SpawnTool::Bridge => {
-            // Road/Trail/Highway/Bridge are drag-to-draw tools.
-            // The first click starts the RoadDraft; subsequent movement
-            // adds points; mouse-up fires PlaceRoadRequest.
-            // For single-click: send a short segment at the click point.
-            if let Some(ref bridge) = bridge {
-                bridge.send_rpc(
-                    "sim.command",
-                    serde_json::json!({
-                        "action": "road",
-                        "kind": format!("{:?}", active.tool).to_lowercase(),
-                        "points": [
-                            {"x": position.x, "z": position.z},
-                            {"x": position.x + 5.0, "z": position.z + 5.0}
-                        ],
-                    }),
-                );
-            } else if bridge.is_none() && live.is_none() {
-                let half = WORLD_SIZE * 0.5;
-                let mut start = position;
-                start.y = terrain_height(start.x + half, start.z + half);
-                spawn_standalone_road_segment(
-                    &mut commands,
-                    &mut meshes,
-                    &mut materials,
-                    active.tool,
-                    start,
-                );
-            }
-        }
+        // Road tools: drag-to-draw handled by `update_road_draft`.
+        SpawnTool::Road | SpawnTool::Trail | SpawnTool::Highway | SpawnTool::Bridge => {}
         SpawnTool::Vehicle => {
             // Vehicle placement
             if let Some(ref bridge) = bridge {
@@ -1118,10 +1090,14 @@ fn handle_spawn_tool_clicks(
                     }),
                 );
             } else if bridge.is_none() && live.is_none() {
+                let (Some(meshes), Some(materials)) = (meshes.as_deref_mut(), materials.as_deref_mut())
+                else {
+                    return;
+                };
                 let half = WORLD_SIZE * 0.5;
                 let mut seated = position;
                 seated.y = terrain_height(seated.x + half, seated.z + half);
-                spawn_standalone_vehicle(&mut commands, &mut meshes, &mut materials, seated);
+                spawn_standalone_vehicle(&mut commands, meshes, materials, seated);
             }
         }
     }
@@ -1129,15 +1105,12 @@ fn handle_spawn_tool_clicks(
 
 fn spawn_standalone_road_segment(
     commands: &mut Commands,
-    meshes: &mut ResMut<Assets<Mesh>>,
-    materials: &mut ResMut<Assets<StandardMaterial>>,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
     tool: SpawnTool,
-    position: Vec3,
+    start: Vec3,
+    end: Vec3,
 ) {
-    let half = WORLD_SIZE * 0.5;
-    let start = position;
-    let mut end = position + Vec3::new(5.0, 0.0, 5.0);
-    end.y = terrain_height(end.x + half, end.z + half);
     let delta = end - start;
     let length = delta.length().max(0.1);
     let mid = (start + end) * 0.5;
@@ -1164,8 +1137,8 @@ fn spawn_standalone_road_segment(
 
 fn spawn_standalone_vehicle(
     commands: &mut Commands,
-    meshes: &mut ResMut<Assets<Mesh>>,
-    materials: &mut ResMut<Assets<StandardMaterial>>,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
     position: Vec3,
 ) {
     let body_y = position.y + 0.6;
@@ -1192,6 +1165,130 @@ fn spawn_standalone_vehicle(
         Name::new("StandaloneVehicleCab"),
     ));
 }
+
+fn update_road_draft(
+    buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    settings: Option<Res<GameSettings>>,
+    active: Res<ActiveTool>,
+    marker: Res<CursorMarker>,
+    over_ui: Res<PointerOverUi>,
+    bridge: Option<Res<ServerBridge>>,
+    live: Option<Res<LiveBridge>>,
+    mode: Option<Res<crate::AttachMode>>,
+    mut draft: ResMut<RoadDraft>,
+    mut commands: Commands,
+    mut meshes: Option<ResMut<Assets<Mesh>>>,
+    mut materials: Option<ResMut<Assets<StandardMaterial>>>,
+) {
+    let is_road_tool = matches!(
+        active.tool,
+        SpawnTool::Road | SpawnTool::Trail | SpawnTool::Highway | SpawnTool::Bridge
+    );
+    if !is_road_tool {
+        draft.points.clear();
+        draft.tool = None;
+        return;
+    }
+
+    let pressed = select_action_binding(settings.as_deref()).is_pressed(&keys, &buttons);
+    let just_pressed =
+        select_action_binding(settings.as_deref()).is_just_pressed(&keys, &buttons);
+
+    // Server-attached mode: preserve click-to-place short segment behavior.
+    if server_tools_active(mode.as_deref(), bridge.is_some() || live.is_some()) {
+        draft.points.clear();
+        draft.tool = None;
+        if just_pressed && !over_ui.0 {
+            if let Some(point) = marker.position {
+                if let Some(ref bridge) = bridge {
+                    bridge.send_rpc(
+                        "sim.command",
+                        serde_json::json!({
+                            "action": "road",
+                            "kind": format!("{:?}", active.tool).to_lowercase(),
+                            "points": [
+                                {"x": point.x, "z": point.z},
+                                {"x": point.x + 5.0, "z": point.z + 5.0}
+                            ],
+                        }),
+                    );
+                }
+            }
+        }
+        return;
+    }
+
+    let (Some(mut meshes), Some(mut materials)) = (meshes, materials) else {
+        return;
+    };
+
+    if !pressed {
+        // Finalize on release edge: draft has points means we were dragging.
+        if !draft.points.is_empty() {
+            if draft.points.len() == 1 {
+                let start = draft.points[0];
+                let mut end = start + Vec3::new(5.0, 0.0, 5.0);
+                let half = WORLD_SIZE * 0.5;
+                end.y = terrain_height(end.x + half, end.z + half) + 0.05;
+                spawn_standalone_road_segment(
+                    &mut commands,
+                    &mut meshes,
+                    &mut materials,
+                    active.tool,
+                    start,
+                    end,
+                );
+            }
+            draft.points.clear();
+            draft.tool = None;
+        }
+        return;
+    }
+
+    // Pressed.
+    if over_ui.0 {
+        return;
+    }
+    let Some(mut point) = marker.position else {
+        return;
+    };
+    let half = WORLD_SIZE * 0.5;
+    point.y = terrain_height(point.x + half, point.z + half) + 0.05;
+
+    if just_pressed || draft.tool != Some(active.tool) || draft.points.is_empty() {
+        draft.points.clear();
+        draft.points.push(point);
+        draft.tool = Some(active.tool);
+        return;
+    }
+
+    if let Some(last) = draft.points.last().copied() {
+        let dist = last.distance(point);
+        if dist >= 2.0 {
+            let steps = ((dist / 2.0).ceil() as usize).clamp(1, 64);
+            let mut prev = last;
+            for i in 1..=steps {
+                let t = i as f32 / steps as f32;
+                let mut p = last.lerp(point, t);
+                p.y = terrain_height(p.x + half, p.z + half) + 0.05;
+                if p.distance(prev) >= 0.5 {
+                    spawn_standalone_road_segment(
+                        &mut commands,
+                        &mut meshes,
+                        &mut materials,
+                        active.tool,
+                        prev,
+                        p,
+                    );
+                    draft.points.push(p);
+                    prev = p;
+                }
+            }
+        }
+    }
+}
+
 
 fn resolve_selection_and_destruction(
     mut commands: Commands,

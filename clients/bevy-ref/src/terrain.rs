@@ -403,6 +403,130 @@ pub fn mutate_active_field_and_remesh(mut mutate: impl FnMut(&mut TerrainFieldDa
     mesh
 }
 
+/// Mutate the active terrain field and update only the dirty mesh region in place.
+///
+/// This avoids full mesh/index rebuilds for local brush/disaster strokes.
+/// The dirty rect is derived from `(center_x, center_z, radius)` in world space.
+pub fn mutate_active_field_dirty_rect<F>(
+    center_x: f32,
+    center_z: f32,
+    radius: f32,
+    mesh: &mut Mesh,
+    mut f: F,
+) where
+    F: FnMut(&mut TerrainFieldData),
+{
+    let mut data = snapshot_active_field();
+    let before = data.clone();
+    f(&mut data);
+
+    let grid = data.grid;
+    if grid < 2 || data.heights.len() != grid * grid || data.biomes.len() != grid * grid {
+        install_terrain_field_data(data);
+        return;
+    }
+
+    let cell = data.world_size / (grid - 1) as f32;
+    let half = data.world_size * 0.5;
+    let min_x = ((center_x - radius + half) / cell).floor() as isize - 1;
+    let max_x = ((center_x + radius + half) / cell).ceil() as isize + 1;
+    let min_z = ((center_z - radius + half) / cell).floor() as isize - 1;
+    let max_z = ((center_z + radius + half) / cell).ceil() as isize + 1;
+    let min_x = min_x.clamp(0, (grid - 1) as isize) as usize;
+    let max_x = max_x.clamp(0, (grid - 1) as isize) as usize;
+    let min_z = min_z.clamp(0, (grid - 1) as isize) as usize;
+    let max_z = max_z.clamp(0, (grid - 1) as isize) as usize;
+
+    // Normals need a 1-cell border because they depend on neighbors.
+    let n_min_x = min_x.saturating_sub(1);
+    let n_max_x = (max_x + 1).min(grid - 1);
+    let n_min_z = min_z.saturating_sub(1);
+    let n_max_z = (max_z + 1).min(grid - 1);
+
+    let mut changed_any = false;
+    'outer: for z in min_z..=max_z {
+        for x in min_x..=max_x {
+            let i = data.idx(x, z);
+            if before.heights[i] != data.heights[i] || before.biomes[i] != data.biomes[i] {
+                changed_any = true;
+                break 'outer;
+            }
+        }
+    }
+
+    // Install field regardless (physics/height queries must see it).
+    let height_scale = data.height_scale;
+    install_terrain_field_data(data.clone());
+    if !changed_any {
+        return;
+    }
+
+    // Positions (in-place).
+    if let Some(bevy::mesh::VertexAttributeValues::Float32x3(positions)) =
+        mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
+    {
+        for z in n_min_z..=n_max_z {
+            for x in n_min_x..=n_max_x {
+                let i = z * grid + x;
+                if i >= positions.len() {
+                    continue;
+                }
+                let h = data.heights[i];
+                let wx = x as f32 * cell - half;
+                let wz = z as f32 * cell - half;
+                positions[i] = [wx, h, wz];
+            }
+        }
+    } else {
+        return;
+    }
+
+    // Normals (in-place, includes 1-cell border).
+    if let Some(bevy::mesh::VertexAttributeValues::Float32x3(normals)) =
+        mesh.attribute_mut(Mesh::ATTRIBUTE_NORMAL)
+    {
+        for z in n_min_z..=n_max_z {
+            for x in n_min_x..=n_max_x {
+                let i = z * grid + x;
+                if i < normals.len() {
+                    normals[i] = fd_normal_for_data(&data, x, z, cell);
+                }
+            }
+        }
+    }
+
+    // Colors (in-place, dirty cells only).
+    if let Some(bevy::mesh::VertexAttributeValues::Float32x4(colors)) =
+        mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR)
+    {
+        for z in n_min_z..=n_max_z {
+            for x in n_min_x..=n_max_x {
+                let in_dirty = x >= min_x && x <= max_x && z >= min_z && z <= max_z;
+                if !in_dirty {
+                    continue;
+                }
+                let i = z * grid + x;
+                if i < colors.len() {
+                    let h = data.heights[i];
+                    colors[i] = biome_color_for_field(data.biomes[i], h, height_scale);
+                }
+            }
+        }
+    }
+}
+
+fn fd_normal_for_data(data: &TerrainFieldData, x: usize, z: usize, cell: f32) -> [f32; 3] {
+    let g = data.grid;
+    let xl = data.heights[idx_in(g, x.saturating_sub(1), z)];
+    let xr = data.heights[idx_in(g, (x + 1).min(g - 1), z)];
+    let zl = data.heights[idx_in(g, x, z.saturating_sub(1))];
+    let zr = data.heights[idx_in(g, x, (z + 1).min(g - 1))];
+    let dx = (xr - xl) / (2.0 * cell);
+    let dz = (zr - zl) / (2.0 * cell);
+    let n = Vec3::new(-dx, 1.0, -dz).normalize();
+    [n.x, n.y, n.z]
+}
+
 /// Mutate the active terrain field and return rebuilt surface+skirt meshes.
 pub fn mutate_active_field_and_remesh_all(
     mut mutate: impl FnMut(&mut TerrainFieldData),

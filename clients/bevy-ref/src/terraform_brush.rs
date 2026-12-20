@@ -277,7 +277,8 @@ impl Default for BrushSettings {
             family: BrushFamily::Precise,
             target_height: 64.0,
             continuous: true,
-            biome_id: 0,
+            // Default to Grassland (not DeepOcean=0) so Biome brush paints land.
+            biome_id: 5,
         }
     }
 }
@@ -359,6 +360,8 @@ pub struct BrushStroke {
     pub active: bool,
     /// Height captured at the stroke's first contact (for `Flatten`).
     pub anchor_height: Option<f32>,
+    /// Last emitted stamp center, used to interpolate drag strokes.
+    pub last_center: Option<Vec3>,
 }
 
 /// Plugin wiring the brush settings, stroke state, edit message + emit system.
@@ -407,15 +410,24 @@ fn apply_terraform_edits_to_surface_mesh(
     if stamps.is_empty() {
         return;
     }
-    let new_mesh = crate::terrain::mutate_active_field_and_remesh(|data| {
-        for req in &stamps {
-            apply_terraform_stamp_to_field(data, req);
+    // Fast in-place dirty-rect update: no full mesh rebuild, no index rebuild.
+    for (mesh3d, kind) in &mut surface {
+        if kind.0 != crate::terrain::SandboxTerrainKind::Surface {
+            continue;
         }
-    });
-    let handle = meshes.add(new_mesh);
-    for (mut mesh, kind) in &mut surface {
-        if kind.0 == crate::terrain::SandboxTerrainKind::Surface {
-            mesh.0 = handle.clone();
+        let Some(mesh) = meshes.get_mut(&mesh3d.0) else {
+            continue;
+        };
+        for req in &stamps {
+            crate::terrain::mutate_active_field_dirty_rect(
+                req.center.x,
+                req.center.z,
+                req.radius,
+                mesh,
+                |data| {
+                    apply_terraform_stamp_to_field(data, req);
+                },
+            );
         }
     }
 }
@@ -658,6 +670,7 @@ fn emit_terraform_edits(
     if active.tool != SpawnTool::Terraform {
         stroke.active = false;
         stroke.anchor_height = None;
+        stroke.last_center = None;
         return;
     }
 
@@ -666,6 +679,7 @@ fn emit_terraform_edits(
     if released {
         stroke.active = false;
         stroke.anchor_height = None;
+        stroke.last_center = None;
         return;
     }
 
@@ -698,6 +712,7 @@ fn emit_terraform_edits(
     if pressed {
         stroke.active = true;
         stroke.anchor_height = Some(center.y);
+        stroke.last_center = None;
     }
 
     // Flatten targets the first-contact height for the whole stroke.
@@ -706,16 +721,37 @@ fn emit_terraform_edits(
         _ => brush.target_height,
     };
 
-    edits.write(TerraformEditRequest {
-        center,
-        radius: brush.radius,
-        strength: brush.effective_strength(),
-        falloff: brush.falloff,
-        shape: brush.shape,
-        op: brush.op,
-        target_height,
-        biome_id: brush.biome_id,
-    });
+    // Interpolate BrushStroke.last_center -> center when dragging so strokes are smooth, not jagged.
+    let mut stamp_points: Vec<Vec3> = Vec::new();
+    if let Some(last) = stroke.last_center {
+        let dist = last.distance(center);
+        let step = (brush.radius * 0.35).max(0.75);
+        if dist > step {
+            let steps = ((dist / step).ceil() as usize).clamp(1, 64);
+            for i in 1..=steps {
+                let t = i as f32 / steps as f32;
+                stamp_points.push(last.lerp(center, t));
+            }
+        } else {
+            stamp_points.push(center);
+        }
+    } else {
+        stamp_points.push(center);
+    }
+    stroke.last_center = Some(center);
+
+    for p in stamp_points {
+        edits.write(TerraformEditRequest {
+            center: p,
+            radius: brush.radius,
+            strength: brush.effective_strength(),
+            falloff: brush.falloff,
+            shape: brush.shape,
+            op: brush.op,
+            target_height,
+            biome_id: brush.biome_id,
+        });
+    }
 }
 
 /// egui control surface: brush size / strength / falloff / shape sliders, the

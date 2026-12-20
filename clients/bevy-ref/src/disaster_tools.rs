@@ -179,15 +179,24 @@ fn apply_disaster_requests_to_surface_mesh(
     if stamps.is_empty() {
         return;
     }
-    let new_mesh = crate::terrain::mutate_active_field_and_remesh(|field| {
-        for req in &stamps {
-            apply_disaster_to_field(field, *req);
+    // Fast in-place dirty-rect update: no full mesh rebuild, no index rebuild.
+    for (mesh3d, kind) in &mut surface {
+        if kind.0 != crate::terrain::SandboxTerrainKind::Surface {
+            continue;
         }
-    });
-    let handle = meshes.add(new_mesh);
-    for (mut mesh, kind) in &mut surface {
-        if kind.0 == crate::terrain::SandboxTerrainKind::Surface {
-            mesh.0 = handle.clone();
+        let Some(mesh) = meshes.get_mut(&mesh3d.0) else {
+            continue;
+        };
+        for req in &stamps {
+            crate::terrain::mutate_active_field_dirty_rect(
+                req.center.x,
+                req.center.z,
+                req.kind.radius(),
+                mesh,
+                |field| {
+                    apply_disaster_to_field(field, *req);
+                },
+            );
         }
     }
 }

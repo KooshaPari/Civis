@@ -954,13 +954,14 @@ fn apply_subtool_selection(
 fn draw_subtool_controls(
     ui: &mut egui::Ui,
     current: SubTool,
-    brush: Option<&mut BrushSettings>,
+    mut brush: Option<&mut BrushSettings>,
     selected_material: Option<&mut SelectedMaterial>,
 ) {
     ui.vertical(|ui| {
+        let is_biome_paint = current == SubTool::PaintBiome;
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Brush").color(KC_TEXT_3).small());
-            if let Some(brush) = brush {
+            if let Some(brush) = brush.as_deref_mut() {
                 ui.add(
                     egui::Slider::new(
                         &mut brush.radius,
@@ -1000,6 +1001,56 @@ fn draw_subtool_controls(
             }
         });
 
+        if is_biome_paint {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("Biome").color(KC_TEXT_3).small());
+                const BIOMES: [(&str, u8); 12] = [
+                    ("Grassland", 5),
+                    ("Forest", 6),
+                    ("Desert", 3),
+                    ("Savanna", 4),
+                    ("Taiga", 7),
+                    ("Tundra", 8),
+                    ("Rock", 9),
+                    ("Snow", 10),
+                    ("Beach", 2),
+                    ("River", 11),
+                    ("Shallow", 1),
+                    ("DeepOcean", 0),
+                ];
+                if let Some(brush) = brush.as_deref_mut() {
+                    for (name, id) in BIOMES {
+                        let selected = brush.biome_id == id;
+                        let text = egui::RichText::new(name)
+                            .size(12.0)
+                            .color(if selected { KC_TEXT_1 } else { KC_TEXT_2 });
+                        let btn = egui::Button::new(text)
+                            .fill(if selected {
+                                egui::Color32::from_rgb(70, 130, 70)
+                            } else {
+                                KC_BG_SOFT.gamma_multiply(0.55)
+                            })
+                            .stroke(if selected {
+                                egui::Stroke::new(1.0, ACCENT)
+                            } else {
+                                egui::Stroke::new(1.0, KC_DIVIDER)
+                            })
+                            .corner_radius(egui::CornerRadius::same(8));
+                        if ui.add(btn).clicked() {
+                            brush.biome_id = id;
+                        }
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new("biome picker available in terrain mode")
+                            .color(KC_TEXT_3)
+                            .small(),
+                    );
+                }
+            });
+        }
+
         let show_materials = matches!(
             current,
             SubTool::Water
@@ -1012,6 +1063,38 @@ fn draw_subtool_controls(
         if show_materials {
             ui.add_space(6.0);
             if let Some(selected_material) = selected_material {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Material").color(KC_TEXT_3).small());
+                    ui.add(egui::Slider::new(&mut selected_material.size, 0.5..=16.0).text("size"));
+                    ui.add(
+                        egui::Slider::new(&mut selected_material.strength, 0.0..=1.0)
+                            .text("strength"),
+                    );
+                    ui.separator();
+                    ui.label(egui::RichText::new("mode").color(KC_TEXT_3).small());
+                    for mode in material_brush_ui::MaterialPaintMode::ALL {
+                        let selected = selected_material.mode == mode;
+                        let text = egui::RichText::new(mode.label())
+                            .size(12.0)
+                            .color(if selected { KC_TEXT_1 } else { KC_TEXT_2 });
+                        let btn = egui::Button::new(text)
+                            .fill(if selected {
+                                egui::Color32::from_rgb(70, 110, 140)
+                            } else {
+                                KC_BG_SOFT.gamma_multiply(0.55)
+                            })
+                            .stroke(if selected {
+                                egui::Stroke::new(1.0, ACCENT)
+                            } else {
+                                egui::Stroke::new(1.0, KC_DIVIDER)
+                            })
+                            .corner_radius(egui::CornerRadius::same(8));
+                        if ui.add(btn).clicked() {
+                            selected_material.mode = mode;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
                 material_brush_ui::draw_material_swatches_compact(ui, selected_material);
             } else {
                 ui.label(
@@ -1031,7 +1114,7 @@ fn draw_subtool_controls(
             | SubTool::Wildfire
             | SubTool::Plague => "Click terrain to trigger disaster",
             SubTool::Water | SubTool::Sand | SubTool::Dirt | SubTool::Stone | SubTool::Lava | SubTool::Gas => {
-                "Click/drag terrain to paint material"
+                "Click/drag terrain to paint material (Drop/Replace/Fill/Erase)"
             }
             SubTool::Raise | SubTool::Lower | SubTool::Flatten | SubTool::PaintBiome => {
                 "Click/drag terrain to sculpt"

@@ -1184,8 +1184,9 @@ pub fn pill_button(
     let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
     let enabled = ui.is_enabled();
     let hovered = enabled && resp.hovered();
+    let focused = enabled && resp.has_focus();
     let pressed = enabled && resp.is_pointer_button_down_on();
-    let t = smooth_hover_factor(ui, resp.id.with("hover"), hovered);
+    let t = smooth_hover_factor(ui, resp.id.with("hover"), hovered || focused);
 
     let (base_fill, hover_fill, idle_stroke, hot_stroke, text_col) = match variant {
         PillVariant::Primary => (
@@ -1234,7 +1235,7 @@ pub fn pill_button(
 
     let p = ui.painter();
     p.rect_filled(rect, egui::CornerRadius::same(RADIUS_BTN), fill);
-    if variant != PillVariant::Ghost || hovered {
+    if variant != PillVariant::Ghost || hovered || focused {
         gloss_sheen_40(p, rect, RADIUS_BTN);
         blade_frame(p, rect.shrink(0.5), pressed);
     }

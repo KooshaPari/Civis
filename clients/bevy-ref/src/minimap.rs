@@ -12,6 +12,7 @@ use civ_engine::Building;
 
 use crate::camera::CameraRig;
 use crate::live_stream::ServerBridge;
+#[cfg(feature = "egui")]
 use crate::menus::AppState;
 use crate::sim_bridge::SimState;
 use crate::spawn_tools::{select_action_binding, GameSettings};
@@ -79,6 +80,7 @@ pub struct MinimapPlugin;
 impl Plugin for MinimapPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<MinimapSnapshotState>();
+        #[cfg(feature = "egui")]
         if app.world().get_resource::<State<AppState>>().is_some() {
             // Shell binaries own AppState. The minimap camera renders every
             // frame behind the title art otherwise, pinning Main Menu to ~0.5

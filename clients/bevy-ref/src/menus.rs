@@ -979,13 +979,15 @@ fn draw_main_menu(
             liquid_glass_finish(ui.painter(), response.response.rect, RADIUS_PANEL);
         });
 
-    // Right-side enrichment panel (banners + version card)
-    egui::Area::new(egui::Id::new("main_menu_right"))
-        .anchor(egui::Align2::RIGHT_CENTER, egui::vec2(-48.0, 0.0))
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            let frame = liquid_glass_frame(egui::Margin::same(24), RADIUS_PANEL);
-            let response = frame.show(ui, |ui| {
+    // Right-side enrichment panel (banners + version card).
+    // Hide while the version-history side panel (also Foreground) is open.
+    if !history_open.0 {
+        egui::Area::new(egui::Id::new("main_menu_right"))
+            .anchor(egui::Align2::RIGHT_CENTER, egui::vec2(-48.0, 0.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let frame = liquid_glass_frame(egui::Margin::same(24), RADIUS_PANEL);
+                let response = frame.show(ui, |ui| {
                 ui.set_min_width(300.0);
                 ui.vertical(|ui| {
                     section_header(ui, "What's New", Some("Civis"));
@@ -1049,6 +1051,7 @@ fn draw_main_menu(
                 egui::StrokeKind::Outside,
             );
         });
+    }
 }
 
 /// Register the rasterised menu art once, only after `AssetServer` reports

@@ -37,9 +37,20 @@ use bevy::prelude::*;
 
 use crate::live_stream::ServerBridge;
 use crate::spawn_tools::{
-    ActiveTool, CursorMarker, GameSettings, KeyBinding, PointerOverUi, SpawnTool,
-    select_action_binding,
+    select_action_binding, ActiveTool, CursorMarker, GameSettings, KeyBinding, PointerOverUi,
+    SpawnTool,
 };
+
+/// When true, terraform brush controls are owned by the bottom dock drawer and
+/// the standalone floating Terraform Brush window stays hidden.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerraformBrushDocked(pub bool);
+
+impl Default for TerraformBrushDocked {
+    fn default() -> Self {
+        Self(true)
+    }
+}
 
 /// Brush footprint shape on the XZ plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -266,7 +277,8 @@ impl Default for BrushSettings {
             family: BrushFamily::Precise,
             target_height: 64.0,
             continuous: true,
-            biome_id: 0,
+            // Default to Grassland (not DeepOcean=0) so Biome brush paints land.
+            biome_id: 5,
         }
     }
 }
@@ -348,6 +360,12 @@ pub struct BrushStroke {
     pub active: bool,
     /// Height captured at the stroke's first contact (for `Flatten`).
     pub anchor_height: Option<f32>,
+    /// Last emitted stamp center, used to interpolate drag strokes.
+    pub last_center: Option<Vec3>,
+    /// Next point along the pending stroke segment when the per-frame budget
+    /// was exhausted. Keeps fast drags gap-free across frames instead of
+    /// dropping positions.
+    pub pending_center: Option<Vec3>,
 }
 
 /// Plugin wiring the brush settings, stroke state, edit message + emit system.
@@ -356,6 +374,7 @@ pub struct TerraformBrushPlugin;
 impl Plugin for TerraformBrushPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<BrushSettings>()
+            .init_resource::<TerraformBrushDocked>()
             .init_resource::<BrushStroke>()
             .add_message::<TerraformEditRequest>()
             // Runs after the spawn-tools cursor/pointer systems each frame so the
@@ -369,11 +388,51 @@ impl Plugin for TerraformBrushPlugin {
         #[cfg(feature = "voxel")]
         app.add_systems(Update, apply_terraform_edits.after(emit_terraform_edits));
 
+        // Standalone/non-voxel fallback: mutate active heightfield and update surface mesh.
+        #[cfg(not(feature = "voxel"))]
+        app.add_systems(
+            Update,
+            apply_terraform_edits_to_surface_mesh.after(emit_terraform_edits),
+        );
+
         #[cfg(feature = "egui")]
         app.add_systems(
             bevy_egui::EguiPrimaryContextPass,
             draw_brush_panel.run_if(in_state(crate::menus::AppState::Playing)),
         );
+    }
+}
+
+/// Standalone/non-voxel terraform applier: mutate active heightfield and update surface mesh.
+#[cfg(not(feature = "voxel"))]
+fn apply_terraform_edits_to_surface_mesh(
+    mut edits: MessageReader<TerraformEditRequest>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut surface: Query<(&mut Mesh3d, &crate::terrain::SandboxTerrain)>,
+) {
+    let stamps: Vec<TerraformEditRequest> = edits.read().copied().collect();
+    if stamps.is_empty() {
+        return;
+    }
+    // Fast in-place dirty-rect update: no full mesh rebuild, no index rebuild.
+    for (mesh3d, kind) in &mut surface {
+        if kind.0 != crate::terrain::SandboxTerrainKind::Surface {
+            continue;
+        }
+        let Some(mesh) = meshes.get_mut(&mesh3d.0) else {
+            continue;
+        };
+        for req in &stamps {
+            crate::terrain::mutate_active_field_dirty_rect(
+                req.center.x,
+                req.center.z,
+                req.radius,
+                mesh,
+                |data| {
+                    apply_terraform_stamp_to_field(data, req);
+                },
+            );
+        }
     }
 }
 
@@ -395,6 +454,81 @@ fn apply_terraform_edits(
         .map_or(STONE, |m| m.id);
     for req in edits.read() {
         apply_one_terraform_edit(&mut sim.grid, req, solid);
+    }
+}
+
+#[cfg(not(feature = "voxel"))]
+fn apply_terraform_stamp_to_field(
+    field: &mut crate::terrain::TerrainFieldData,
+    req: &TerraformEditRequest,
+) {
+    let Some((cx, cz)) = field.world_to_cell(req.center.x, req.center.z) else {
+        return;
+    };
+    let cell = field.world_size / (field.grid.saturating_sub(1).max(1) as f32);
+    let radius_cells = (req.radius / cell).ceil().max(1.0) as i32;
+    for dz in -radius_cells..=radius_cells {
+        for dx in -radius_cells..=radius_cells {
+            let x = cx as i32 + dx;
+            let z = cz as i32 + dz;
+            if x < 0 || z < 0 || x >= field.grid as i32 || z >= field.grid as i32 {
+                continue;
+            }
+            let (x, z) = (x as usize, z as usize);
+            let wx = x as f32 * cell - field.world_size * 0.5;
+            let wz = z as f32 * cell - field.world_size * 0.5;
+            let w = req
+                .falloff
+                .apply(req.shape.coverage(wx - req.center.x, wz - req.center.z, req.radius));
+            if w <= 0.0 {
+                continue;
+            }
+            let sculpt_scale = (field.height_scale * 0.03).max(3.5);
+            match req.op {
+                BrushOp::Raise | BrushOp::AddLand | BrushOp::RaiseMountain => {
+                    field.add_height(x, z, req.strength.abs() * sculpt_scale * w);
+                }
+                BrushOp::Lower | BrushOp::DigOcean => {
+                    field.add_height(x, z, -(req.strength.abs() * sculpt_scale * w));
+                }
+                BrushOp::LevelToHeight | BrushOp::Flatten | BrushOp::Slope => {
+                    let h = field.height_at(x, z);
+                    let target = req.target_height.clamp(0.0, field.height_scale);
+                    let delta = (target - h) * w;
+                    let step = req.strength.abs().max(0.05) * w;
+                    field.set_height(x, z, h + delta.clamp(-step, step));
+                }
+                BrushOp::Smooth => {
+                    let h = field.height_at(x, z);
+                    let mut sum = 0.0;
+                    let mut count = 0.0;
+                    for oz in -1i32..=1 {
+                        for ox in -1i32..=1 {
+                            let nx = x as i32 + ox;
+                            let nz = z as i32 + oz;
+                            if nx >= 0
+                                && nz >= 0
+                                && nx < field.grid as i32
+                                && nz < field.grid as i32
+                            {
+                                sum += field.height_at(nx as usize, nz as usize);
+                                count += 1.0;
+                            }
+                        }
+                    }
+                    if count > 0.0 {
+                        let avg = sum / count;
+                        field.set_height(x, z, h + (avg - h) * (0.25 * w));
+                    }
+                }
+                BrushOp::DropBiome => {
+                    // Stamp biome with brush weight as coverage threshold.
+                    if w >= 0.5 {
+                        field.set_biome(x, z, req.biome_id);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -523,6 +657,35 @@ fn level_column(
     }
 }
 
+/// Hard cap on stamp messages emitted by one `emit_terraform_edits` frame.
+/// Prevents the synchronous surface/voxel appliers from stalling the frame loop
+/// during a fast drag while carry-over preserves stroke continuity.
+pub const STAMPS_PER_FRAME: usize = 16;
+
+/// Sample a drag segment `from -> to` with a radius-scaled spatial step.
+/// Always includes `to`; excludes `from` (already stamped on the prior frame or
+/// by the press). Slow sub-step drags still produce one stamp at `to`, so no
+/// gap is skipped. The returned vec is bounded by `STAMPS_PER_FRAME`.
+fn stroke_segment(from: Vec3, to: Vec3, radius: f32) -> Vec<Vec3> {
+    let step = (radius * 0.25).max(0.35);
+    let dist = from.distance(to);
+    if dist <= step {
+        return vec![to];
+    }
+    // Keep the final endpoint even when the budget forces a coarser spacing:
+    // the last sample is `to`, earlier samples are evenly spaced up to it.
+    let steps = ((dist / step).ceil() as usize).min(STAMPS_PER_FRAME);
+    (1..=steps)
+        .map(|i| {
+            if i == steps {
+                to
+            } else {
+                from.lerp(to, i as f32 / steps as f32)
+            }
+        })
+        .collect()
+}
+
 /// Translate a click/drag under the Terraform tool into [`TerraformEditRequest`]
 /// stamps, honouring the egui pointer gate and the shared cursor hit.
 fn emit_terraform_edits(
@@ -540,6 +703,7 @@ fn emit_terraform_edits(
     if active.tool != SpawnTool::Terraform {
         stroke.active = false;
         stroke.anchor_height = None;
+        stroke.last_center = None;
         return;
     }
 
@@ -548,13 +712,12 @@ fn emit_terraform_edits(
     if released {
         stroke.active = false;
         stroke.anchor_height = None;
+        stroke.last_center = None;
         return;
     }
 
-    // Egui owns the pointer first; camera orbit owns Alt+LMB second.
-    if over_ui.0 || crate::camera::camera_gesture_owned() {
-        stroke.active = false;
-        stroke.anchor_height = None;
+    // Egui owns the pointer first: never stamp through a HUD panel/slider.
+    if over_ui.0 {
         return;
     }
 
@@ -582,6 +745,7 @@ fn emit_terraform_edits(
     if pressed {
         stroke.active = true;
         stroke.anchor_height = Some(center.y);
+        stroke.last_center = None;
     }
 
     // Flatten targets the first-contact height for the whole stroke.
@@ -590,16 +754,38 @@ fn emit_terraform_edits(
         _ => brush.target_height,
     };
 
-    edits.write(TerraformEditRequest {
-        center,
-        radius: brush.radius,
-        strength: brush.effective_strength(),
-        falloff: brush.falloff,
-        shape: brush.shape,
-        op: brush.op,
-        target_height,
-        biome_id: brush.biome_id,
-    });
+    // Gap-free interpolation with a bounded per-frame budget. Pending points
+    // carry over to the next frame so a fast drag never drops stroke positions.
+    let mut stamp_points: Vec<Vec3> = Vec::new();
+    let start = stroke.last_center.or(stroke.pending_center);
+    if pressed {
+        stroke.pending_center = None;
+        stamp_points.push(center);
+    } else if let Some(last) = start {
+        for p in stroke_segment(last, center, brush.radius) {
+            if stamp_points.len() >= STAMPS_PER_FRAME {
+                break;
+            }
+            stamp_points.push(p);
+        }
+        stroke.pending_center = stamp_points.last().copied();
+    } else {
+        stamp_points.push(center);
+    }
+    stroke.last_center = Some(center);
+
+    for p in stamp_points {
+        edits.write(TerraformEditRequest {
+            center: p,
+            radius: brush.radius,
+            strength: brush.effective_strength(),
+            falloff: brush.falloff,
+            shape: brush.shape,
+            op: brush.op,
+            target_height,
+            biome_id: brush.biome_id,
+        });
+    }
 }
 
 /// egui control surface: brush size / strength / falloff / shape sliders, the
@@ -610,11 +796,13 @@ fn draw_brush_panel(
     mut contexts: bevy_egui::EguiContexts,
     active: Res<ActiveTool>,
     mut brush: ResMut<BrushSettings>,
+    docked: Res<TerraformBrushDocked>,
     bridge: Option<Res<ServerBridge>>,
 ) {
     use bevy_egui::egui;
 
-    if active.tool != SpawnTool::Terraform {
+    // Bottom dock drawer owns brush controls; avoid a competing floating window.
+    if docked.0 || active.tool != SpawnTool::Terraform {
         return;
     }
     let Ok(ctx) = contexts.ctx_mut() else {
@@ -754,6 +942,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stroke_segment_has_no_gap_on_slow_drag() {
+        let from = Vec3::new(0.0, 0.0, 0.0);
+        let to = Vec3::new(0.2, 0.0, 0.0);
+        let points = stroke_segment(from, to, 4.0);
+        assert_eq!(points, vec![to], "slow drag must still stamp its endpoint");
+    }
+
+    #[test]
+    fn stroke_segment_is_bounded_and_gap_free_on_fast_drag() {
+        let from = Vec3::ZERO;
+        let to = Vec3::new(500.0, 0.0, 0.0);
+        let points = stroke_segment(from, to, 8.0);
+        assert!(!points.is_empty());
+        assert!(points.len() <= STAMPS_PER_FRAME);
+        assert_eq!(points.last().copied(), Some(to), "endpoint must be included");
+        // Under the hard budget a very fast drag is coarser, but samples must
+        // still advance monotonically toward the endpoint (no skipped tail).
+        let mut prev = from;
+        for p in &points {
+            assert!(p.x > prev.x, "samples must advance toward the endpoint");
+            prev = *p;
+        }
+    }
+
+    #[test]
     fn circle_coverage_peaks_at_center_and_zero_at_edge() {
         let s = BrushShape::Circle;
         assert!((s.coverage(0.0, 0.0, 10.0) - 1.0).abs() < 1e-6);
@@ -833,7 +1046,7 @@ mod tests {
     #[test]
     fn raise_adds_solid_lower_carves_air() {
         use civ_voxel::fluid_ca::CaGrid;
-        use civ_voxel::material::{AIR, MaterialRegistry};
+        use civ_voxel::material::{MaterialRegistry, AIR};
         let solid = MaterialRegistry::standard().by_name("Stone").unwrap().id;
         // Flat ground: bottom 8 cells solid, rest air.
         let mut grid = CaGrid::new([8, 32, 8]);

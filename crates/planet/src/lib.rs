@@ -146,6 +146,18 @@ impl PlanetScarLog {
         } else {
             0.0
         };
+        // Validate world-space center components consistently with radius/depth:
+        // non-finite coordinates are meaningless to the renderer and must not
+        // enter the O(1) analytical log. There is no explicit world bound in
+        // this crate, so finite and within a defensive magnitude bound.
+        const MAX_CENTER_ABS: f32 = 1.0e9;
+        let center = center.map(|c| {
+            if c.is_finite() && c.abs() <= MAX_CENTER_ABS {
+                c
+            } else {
+                0.0
+            }
+        });
         self.planet_epoch = self.planet_epoch.saturating_add(1);
         self.scars.push(AnalyticalScar {
             center,
@@ -356,6 +368,23 @@ mod tests {
         let scar = scars.scars[0];
         assert_eq!(scar.radius, 0.0);
         assert_eq!(scar.depth, 0.0);
+        assert_eq!(scar.planet_epoch, 1);
+    }
+
+    /// Non-finite/out-of-bound scar centers are clamped consistently with dimensions.
+    #[test]
+    fn analytical_scar_log_clamps_invalid_center() {
+        let mut scars = PlanetScarLog::new();
+        scars.record_scar(
+            [f32::NAN, f32::INFINITY, 1.0e30],
+            50.0,
+            3.0,
+            1,
+        );
+        let scar = scars.scars[0];
+        assert_eq!(scar.center, [0.0, 0.0, 0.0]);
+        assert_eq!(scar.radius, 50.0);
+        assert_eq!(scar.depth, 3.0);
         assert_eq!(scar.planet_epoch, 1);
     }
 }

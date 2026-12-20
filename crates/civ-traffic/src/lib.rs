@@ -250,6 +250,13 @@ pub struct TrafficGraph {
     /// detail than the coarse [`Self::topology_epoch`]. Push is O(1).
     #[serde(default)]
     pub dirty_edges: Vec<EdgeKey>,
+    /// When true, skip retaining per-edge dirty history on mutation.
+    ///
+    /// Epoch-only consumers need only [`Self::topology_epoch`] for O(1)
+    /// route-cache invalidation and should not pay the per-edge retention
+    /// cost. Detailed edge tracking is opt-in via this flag (off by default).
+    #[serde(default)]
+    pub epoch_only: bool,
 }
 
 impl TrafficGraph {
@@ -390,18 +397,40 @@ impl TrafficGraph {
         self.topology_epoch
     }
 
+    /// Enable or disable detailed dirty-edge retention.
+    ///
+    /// Epoch-only consumers can turn this off to avoid retaining an `EdgeKey`
+    /// per accepted traversal; the monotonic [`Self::topology_epoch`] still
+    /// advances on every mutation, preserving invalidation order semantics.
+    pub fn set_track_dirty_edges(&mut self, enabled: bool) {
+        self.epoch_only = !enabled;
+        if self.epoch_only {
+            self.dirty_edges.clear();
+        }
+    }
+
+    /// True when detailed dirty-edge retention is enabled.
+    #[must_use]
+    pub fn tracks_dirty_edges(&self) -> bool {
+        !self.epoch_only
+    }
+
     /// Drain and return dirty edges accumulated since the last drain.
     ///
     /// This does not change [`Self::topology_epoch`]; callers that only need a
-    /// coarse invalidation can ignore the edge list and compare epochs.
+    /// coarse invalidation can ignore the edge list and compare epochs. In
+    /// epoch-only mode the returned list is always empty.
     pub fn drain_dirty_edges(&mut self) -> Vec<EdgeKey> {
         std::mem::take(&mut self.dirty_edges)
     }
 
     fn note_topology_mutation(&mut self, edge: EdgeKey) {
         self.topology_epoch = self.topology_epoch.saturating_add(1);
-        // O(1) invalidation signal for route caches.
-        self.dirty_edges.push(edge);
+        // O(1) invalidation signal for route caches. Epoch-only consumers skip
+        // per-edge retention; mutation order is still preserved by the epoch.
+        if !self.epoch_only {
+            self.dirty_edges.push(edge);
+        }
     }
 }
 
@@ -565,5 +594,32 @@ mod tests {
         assert_eq!(g.topology_epoch(), 2);
         // Epoch remains the cache invalidation token after draining edge details.
         assert_eq!(g.topology_epoch(), 2);
+    }
+
+    /// Epoch-only mode skips dirty-edge retention but still bumps the epoch in order.
+    #[test]
+    fn epoch_only_mode_skips_dirty_edge_retention() {
+        let mut g = TrafficGraph::new();
+        assert!(g.tracks_dirty_edges());
+        g.set_track_dirty_edges(false);
+        assert!(!g.tracks_dirty_edges());
+
+        let a = wc(0, 0);
+        let b = wc(1, 0);
+        let c = wc(2, 0);
+        g.record_traffic(a, b, 1.0);
+        g.place_segment(b, c, RoadKind::Trail);
+        assert_eq!(g.topology_epoch(), 2);
+        assert!(
+            g.drain_dirty_edges().is_empty(),
+            "epoch-only consumers retain no edge history"
+        );
+        assert_eq!(g.topology_epoch(), 2);
+
+        // Opting back in restores detailed tracking for subsequent mutations.
+        g.set_track_dirty_edges(true);
+        g.record_traffic(a, c, 1.0);
+        assert_eq!(g.topology_epoch(), 3);
+        assert_eq!(g.drain_dirty_edges(), vec![EdgeKey::new(a, c)]);
     }
 }

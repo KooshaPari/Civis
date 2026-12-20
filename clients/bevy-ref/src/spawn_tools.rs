@@ -914,7 +914,10 @@ fn handle_spawn_tool_clicks(
 
     let select_pressed =
         select_action_binding(settings.as_deref()).is_just_pressed(&keys, &buttons);
-    if !select_pressed {
+    // Alt+LMB (and Alt+MMB) are reserved for camera orbit; never let an
+    // orbit press place, terraform, destroy, or otherwise activate a tool.
+    let alt_held = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+    if !select_pressed || alt_held {
         return;
     }
     let Some(position) = marker.position else {
@@ -1579,6 +1582,20 @@ mod tests {
             .events
             .iter()
             .any(|event| event.text == "Server applied terrain disk: 49 voxel writes"));
+    }
+
+    #[cfg(feature = "egui")]
+    #[test]
+    fn alt_left_click_is_reserved_for_orbit_and_does_not_activate_tool() {
+        let (mut app, requests) = terraform_test_app();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::AltLeft);
+        app.update();
+        assert!(
+            requests.try_recv().is_err(),
+            "Alt+LMB must orbit, not send a terraform/tool request"
+        );
     }
 
     #[cfg(feature = "egui")]

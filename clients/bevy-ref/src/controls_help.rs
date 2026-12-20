@@ -67,7 +67,10 @@ fn draw_controls_help(mut contexts: EguiContexts, open: Res<ControlsHelpOpen>) {
                 ("Esc", "Close panels (also pause if none open)"),
                 ("W A S D / Arrows", "Pan camera"),
                 ("Q / E / Shift+Left/Right", "Orbit yaw left / right"),
-                ("R / F / T / G / PgUp / PgDn / Shift+Up/Down", "Tilt pitch up / down"),
+                (
+                    "R / F / PgUp / PgDn / Shift+Up/Down",
+                    "Tilt pitch up / down",
+                ),
                 ("RMB / Alt+Drag", "Orbit yaw + pitch"),
                 ("MMB Drag", "Grab-pan map"),
                 ("Home", "Reset camera"),

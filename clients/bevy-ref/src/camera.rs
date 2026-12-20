@@ -219,17 +219,15 @@ fn apply_camera_input(
             rig.yaw -= YAW_SPEED * dt;
         }
 
-        // R / F, T / G, PageUp / PageDown, Shift+Up / Shift+Down:
+        // R / F, PageUp / PageDown, Shift+Up / Shift+Down:
         // tilt shallower toward the horizon (pitch up) or steeper toward top-down (pitch down).
         if bindings.raise
-            || keys.pressed(KeyCode::KeyT)
             || keys.pressed(KeyCode::PageUp)
             || (shift_held && keys.pressed(KeyCode::ArrowUp))
         {
             rig.pitch = (rig.pitch + PITCH_SPEED * dt).clamp(MIN_PITCH, MAX_PITCH);
         }
         if bindings.lower
-            || keys.pressed(KeyCode::KeyG)
             || keys.pressed(KeyCode::PageDown)
             || (shift_held && keys.pressed(KeyCode::ArrowDown))
         {
@@ -389,7 +387,8 @@ mod tests {
             let dir_w = delta_w.normalize();
             assert!(
                 dir_w.dot(cam_fwd) > 0.99 && dir_w.dot(cam_right).abs() < 1e-4,
-                "W must move along camera ground forward at yaw={yaw}: delta={delta_w:?}, fwd={cam_fwd:?}"
+                "W must move along camera ground forward at yaw={yaw}: \
+                 delta={delta_w:?}, fwd={cam_fwd:?}"
             );
 
             let delta_up = step_keys(&mut app, yaw, dt, &[KeyCode::ArrowUp]);
@@ -414,7 +413,8 @@ mod tests {
             let dir_d = delta_d.normalize();
             assert!(
                 dir_d.dot(cam_right) > 0.99 && dir_d.dot(cam_fwd).abs() < 1e-4,
-                "D must strafe along camera ground right at yaw={yaw}: delta={delta_d:?}, right={cam_right:?}"
+                "D must strafe along camera ground right at yaw={yaw}: \
+                 delta={delta_d:?}, right={cam_right:?}"
             );
 
             let delta_right = step_keys(&mut app, yaw, dt, &[KeyCode::ArrowRight]);
@@ -606,7 +606,9 @@ mod tests {
             keys.press(KeyCode::KeyQ);
         }
         app.update();
-        assert!((app.world().resource::<CameraRig>().yaw - (base.yaw + YAW_SPEED * dt)).abs() < 1e-4);
+        assert!(
+            (app.world().resource::<CameraRig>().yaw - (base.yaw + YAW_SPEED * dt)).abs() < 1e-4
+        );
 
         let mut app = camera_input_app();
         app.world_mut()
@@ -617,7 +619,9 @@ mod tests {
             keys.press(KeyCode::KeyE);
         }
         app.update();
-        assert!((app.world().resource::<CameraRig>().yaw - (base.yaw - YAW_SPEED * dt)).abs() < 1e-4);
+        assert!(
+            (app.world().resource::<CameraRig>().yaw - (base.yaw - YAW_SPEED * dt)).abs() < 1e-4
+        );
 
         let mut app = camera_input_app();
         app.world_mut()
@@ -650,8 +654,8 @@ mod tests {
                 < 1e-4
         );
 
-        // R / T tilt pitch up (shallower toward horizon) without changing target.y.
-        for key in [KeyCode::KeyR, KeyCode::KeyT] {
+        // R tilts pitch up (shallower toward horizon) without changing target.y.
+        for key in [KeyCode::KeyR] {
             let mut app = camera_input_app();
             app.world_mut()
                 .resource_mut::<Time>()
@@ -673,8 +677,8 @@ mod tests {
             );
         }
 
-        // F / G tilt pitch down (steeper toward top-down) without changing target.y.
-        for key in [KeyCode::KeyF, KeyCode::KeyG] {
+        // F tilts pitch down (steeper toward top-down) without changing target.y.
+        for key in [KeyCode::KeyF] {
             let mut app = camera_input_app();
             app.world_mut()
                 .resource_mut::<Time>()
@@ -708,7 +712,10 @@ mod tests {
             keys.press(KeyCode::Equal);
         }
         app.update();
-        assert_eq!(app.world().resource::<CameraRig>().distance, MIN_ORBIT_DISTANCE);
+        assert_eq!(
+            app.world().resource::<CameraRig>().distance,
+            MIN_ORBIT_DISTANCE
+        );
 
         app.world_mut().resource_mut::<CameraRig>().distance = MAX_ORBIT_DISTANCE;
         {
@@ -721,7 +728,10 @@ mod tests {
             });
         }
         app.update();
-        assert_eq!(app.world().resource::<CameraRig>().distance, MAX_ORBIT_DISTANCE);
+        assert_eq!(
+            app.world().resource::<CameraRig>().distance,
+            MAX_ORBIT_DISTANCE
+        );
     }
 
     /// Reset (Home key) restores the rig to CameraRig::default() in one shot.

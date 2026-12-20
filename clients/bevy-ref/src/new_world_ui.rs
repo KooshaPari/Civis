@@ -43,7 +43,7 @@ pub struct NewWorldDraft {
     pub seed_tail_input: String,
     pub preview_texture: Option<egui::TextureHandle>,
     pub preview_field: Option<GeneratedTerrainField>,
-    last_preview_key: Option<(u64, usize, usize, usize, u32, usize, i32)>,
+    last_preview_key: Option<(u64, usize, usize, usize, u32, usize, i32, usize)>,
 }
 
 impl Default for NewWorldDraft {
@@ -62,7 +62,7 @@ impl Default for NewWorldDraft {
 }
 
 impl NewWorldDraft {
-    fn preview_key(&self) -> (u64, usize, usize, usize, u32, usize, i32) {
+    fn preview_key(&self) -> (u64, usize, usize, usize, u32, usize, i32, usize) {
         (
             self.spec.seed_base,
             self.spec.world_style.index(),
@@ -71,6 +71,7 @@ impl NewWorldDraft {
             self.spec.civ_count,
             self.spec.universe_theme.index(),
             self.spec.start_year,
+            self.spec.starting_era.index(),
         )
     }
 

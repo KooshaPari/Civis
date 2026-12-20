@@ -72,7 +72,7 @@ fn draw_controls_help(mut contexts: EguiContexts, open: Res<ControlsHelpOpen>) {
                 ("MMB Drag", "Grab-pan map"),
                 ("R / F", "Raise / lower"),
                 ("Home", "Reset camera"),
-                ("Scroll / = / -", "Zoom in / out"),
+                ("Scroll / Num+ / Num-", "Zoom in / out"),
                 ("1\u{2013}4", "Sim speed"),
                 ("Shift+1\u{2013}9", "Tool categories"),
                 ("Ctrl+K", "Holocron verb launcher"),

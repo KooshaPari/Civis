@@ -89,11 +89,16 @@ pub fn camera_input(
             .is_pressed(&keys, &mouse_buttons)
     };
     let binding_just_pressed = |action: &str, fallback: KeyCode| -> bool {
-        settings
+        let binding = settings
             .as_ref()
             .and_then(|s| s.key_for(action))
-            .unwrap_or(KeyBinding::Key(fallback))
-            .is_just_pressed(&keys, &mouse_buttons)
+            .unwrap_or(KeyBinding::Key(fallback));
+        // Mouse-bound actions must respect egui pointer capture; keyboard-bound
+        // actions stay available while the pointer is over UI.
+        if matches!(binding, KeyBinding::Mouse(_)) && ui_wants_pointer {
+            return false;
+        }
+        binding.is_just_pressed(&keys, &mouse_buttons)
     };
     let bindings = CameraBindingQueries {
         move_forward: binding_pressed(ACTION_CAMERA_MOVE_FORWARD, KeyCode::KeyW),
@@ -109,7 +114,7 @@ pub fn camera_input(
             .and_then(|s| s.key_for(ACTION_CAMERA_ROTATE))
             .unwrap_or(KeyBinding::Mouse(MouseButton::Right))
             .is_pressed(&keys, &mouse_buttons),
-        zoom_in: binding_just_pressed(ACTION_CAMERA_ZOOM_IN, KeyCode::Equal),
+        zoom_in: binding_just_pressed(ACTION_CAMERA_ZOOM_IN, KeyCode::NumpadAdd),
         zoom_out: binding_just_pressed(ACTION_CAMERA_ZOOM_OUT, KeyCode::Minus),
         reset: binding_just_pressed(ACTION_CAMERA_RESET, KeyCode::Home),
     };
@@ -145,7 +150,7 @@ pub fn camera_input(
         orbit_left: keys.pressed(KeyCode::KeyQ),
         orbit_right: keys.pressed(KeyCode::KeyE),
         rotate: mouse_buttons.pressed(MouseButton::Right),
-        zoom_in: keys.just_pressed(KeyCode::Equal),
+        zoom_in: keys.just_pressed(KeyCode::NumpadAdd),
         zoom_out: keys.just_pressed(KeyCode::Minus),
         reset: keys.just_pressed(KeyCode::Home),
     };
@@ -474,7 +479,7 @@ mod tests {
         {
             let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
             keys.clear();
-            keys.press(KeyCode::Equal);
+            keys.press(KeyCode::NumpadAdd);
         }
         app.update();
         assert_eq!(app.world().resource::<CameraRig>().distance, 170.0);
@@ -675,7 +680,7 @@ mod tests {
         {
             let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
             keys.reset_all();
-            keys.press(KeyCode::Equal);
+            keys.press(KeyCode::NumpadAdd);
         }
         app.update();
         assert_eq!(

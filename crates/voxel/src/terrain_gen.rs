@@ -105,7 +105,7 @@ impl WorldEngineStyle {
                 "Elevated plateaus, terraced canyonlands, alpine ridges, and basin lakes."
             }
             Self::OsmImport => {
-                "Samples a local elevation grid (PGM/PNG/CSV/JSON) with zero network access."
+                "Samples a local elevation grid (PGM or CSV/whitespace matrix) with zero network access."
             }
         }
     }
@@ -761,7 +761,10 @@ impl OsmHeightmapSource {
         if width < 2 || height < 2 {
             return Err("OSM heightmap grid must be at least 2x2.".to_string());
         }
-        if elevations.len() != width * height {
+        let expected = width
+            .checked_mul(height)
+            .ok_or_else(|| "OSM heightmap dimensions overflow.".to_string())?;
+        if elevations.len() != expected {
             return Err(format!(
                 "OSM heightmap length {} does not match {}x{}.",
                 elevations.len(),
@@ -790,13 +793,15 @@ impl OsmHeightmapSource {
     /// Decode ASCII (`P2`) or binary (`P5`) PGM elevation files natively.
     pub fn from_pgm_bytes(bytes: &[u8], source_name: impl Into<String>) -> Result<Self, String> {
         let mut idx = 0usize;
+        // Netpbm whitespace: TAB(0x09) LF(0x0A) VT(0x0B) FF(0x0C) CR(0x0D) SPACE(0x20).
+        let is_pgm_ws = |b: u8| matches!(b, 0x09..=0x0D | 0x20);
         let skip_ws_and_comments = |data: &[u8], pos: &mut usize| {
             while *pos < data.len() {
                 let b = data[*pos];
-                if b.is_ascii_whitespace() {
+                if is_pgm_ws(b) {
                     *pos += 1;
                 } else if b == b'#' {
-                    while *pos < data.len() && data[*pos] != b'\n' {
+                    while *pos < data.len() && !is_pgm_ws(data[*pos]) {
                         *pos += 1;
                     }
                 } else {
@@ -807,7 +812,7 @@ impl OsmHeightmapSource {
         let next_token = |data: &[u8], pos: &mut usize| -> Option<String> {
             skip_ws_and_comments(data, pos);
             let start = *pos;
-            while *pos < data.len() && !data[*pos].is_ascii_whitespace() && data[*pos] != b'#' {
+            while *pos < data.len() && !is_pgm_ws(data[*pos]) && data[*pos] != b'#' {
                 *pos += 1;
             }
             if start == *pos {
@@ -834,31 +839,45 @@ impl OsmHeightmapSource {
             .filter(|&v| v > 0)
             .ok_or_else(|| "Invalid PGM maxval.".to_string())?;
 
-        let mut elevations = Vec::with_capacity(w * h);
+        let sample_count = w
+            .checked_mul(h)
+            .ok_or_else(|| "PGM dimensions overflow.".to_string())?;
+        let mut elevations = Vec::with_capacity(sample_count);
         if magic == "P2" {
-            for _ in 0..(w * h) {
+            for _ in 0..sample_count {
                 let val: f32 = next_token(bytes, &mut idx)
                     .and_then(|s| s.parse().ok())
                     .ok_or_else(|| "Truncated ASCII PGM data.".to_string())?;
                 elevations.push((val / maxval as f32).clamp(0.0, 1.0));
             }
         } else {
-            if idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            // Next token left the first separator byte unconsumed. Consume one
+            // separator byte, then a trailing LF for CRLF, so a whitespace-valued
+            // first pixel is preserved.
+            if idx < bytes.len() && is_pgm_ws(bytes[idx]) {
                 idx += 1;
+                if idx < bytes.len() && bytes[idx] == b'\n' {
+                    idx += 1;
+                }
             }
-            let expected_bytes = if maxval > 255 { w * h * 2 } else { w * h };
+            let expected_bytes = if maxval > 255 {
+                sample_count.checked_mul(2)
+            } else {
+                Some(sample_count)
+            }
+            .ok_or_else(|| "PGM byte count overflow.".to_string())?;
             if bytes.len().saturating_sub(idx) < expected_bytes {
                 return Err("Truncated binary PGM payload.".to_string());
             }
             if maxval > 255 {
-                for i in 0..(w * h) {
+                for i in 0..sample_count {
                     let hi = u16::from(bytes[idx + i * 2]);
                     let lo = u16::from(bytes[idx + i * 2 + 1]);
                     let val = f32::from((hi << 8) | lo);
                     elevations.push((val / maxval as f32).clamp(0.0, 1.0));
                 }
             } else {
-                for i in 0..(w * h) {
+                for i in 0..sample_count {
                     elevations.push((f32::from(bytes[idx + i]) / maxval as f32).clamp(0.0, 1.0));
                 }
             }
@@ -874,11 +893,23 @@ impl OsmHeightmapSource {
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            let vals: Vec<f32> = trimmed
-                .split(|c: char| c == ',' || c.is_whitespace())
-                .filter(|tok| !tok.is_empty())
-                .filter_map(|tok| tok.parse::<f32>().ok())
-                .collect();
+            let has_comma = trimmed.contains(',');
+            let vals: Result<Vec<f32>, String> = if has_comma {
+                trimmed
+                    .split(',')
+                    .map(|tok| {
+                        tok.trim()
+                            .parse::<f32>()
+                            .map_err(|_| format!("Invalid CSV cell '{}'.", tok.trim()))
+                    })
+                    .collect()
+            } else {
+                Ok(trimmed
+                    .split_whitespace()
+                    .filter_map(|tok| tok.parse::<f32>().ok())
+                    .collect())
+            };
+            let vals = vals?;
             if !vals.is_empty() {
                 rows.push(vals);
             }
@@ -1148,7 +1179,8 @@ pub fn generate_world_field<F>(
 where
     F: FnMut(u8, u8, &str),
 {
-    let grid = grid.max(32);
+    const MAX_GRID: usize = 4096;
+    let grid = grid.clamp(32, MAX_GRID);
     let composite = CompositeSeed::from_spec(spec);
     let seed = composite.effective_seed();
     let world_extent_m = spec.world_size.extent_m();
@@ -1575,9 +1607,15 @@ pub fn fbm2(x: f32, z: f32, octaves: u32, seed: u64) -> f32 {
     let mut amp = 1.0_f32;
     let mut freq = 1.0_f32;
     let mut norm = 0.0_f32;
+    let octaves = octaves.min(16);
     for oct in 0..octaves {
         let oct_seed = seed ^ (u64::from(oct).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        sum += value_noise2(x * freq, z * freq, oct_seed) * amp;
+        let sx = x * freq;
+        let sz = z * freq;
+        if !sx.is_finite() || !sz.is_finite() {
+            break;
+        }
+        sum += value_noise2(sx, sz, oct_seed) * amp;
         norm += amp;
         freq *= 2.03;
         amp *= 0.5;
@@ -1597,9 +1635,15 @@ pub fn ridged_fbm2(x: f32, z: f32, octaves: u32, seed: u64) -> f32 {
     let mut amp = 0.5_f32;
     let mut freq = 1.0_f32;
     let mut norm = 0.0_f32;
+    let octaves = octaves.min(16);
     for oct in 0..octaves {
         let oct_seed = seed ^ (u64::from(oct).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-        let n = value_noise2(x * freq, z * freq, oct_seed) * 2.0 - 1.0;
+        let sx = x * freq;
+        let sz = z * freq;
+        if !sx.is_finite() || !sz.is_finite() {
+            break;
+        }
+        let n = value_noise2(sx, sz, oct_seed) * 2.0 - 1.0;
         let r = 1.0 - n.abs();
         sum += r * r * amp;
         norm += amp;

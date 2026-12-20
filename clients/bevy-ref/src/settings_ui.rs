@@ -971,7 +971,7 @@ fn default_keybinds() -> Vec<Keybind> {
         Keybind::new(ACTION_CAMERA_ORBIT_RIGHT, KeyBinding::Key(KeyCode::KeyE)),
         Keybind::new(ACTION_CAMERA_ZOOM, KeyBinding::Mouse(MouseButton::Middle)),
         Keybind::new(ACTION_CAMERA_RESET, KeyBinding::Key(KeyCode::Home)),
-        Keybind::new(ACTION_CAMERA_ZOOM_IN, KeyBinding::Key(KeyCode::Equal)),
+        Keybind::new(ACTION_CAMERA_ZOOM_IN, KeyBinding::Key(KeyCode::NumpadAdd)),
         Keybind::new(ACTION_CAMERA_ZOOM_OUT, KeyBinding::Key(KeyCode::Minus)),
         Keybind::new(ACTION_SELECT_OR_PICK, KeyBinding::Mouse(MouseButton::Left)),
         Keybind::new(ACTION_CLOSE_PANEL, KeyBinding::Key(KeyCode::Escape)),
@@ -1297,13 +1297,24 @@ fn open_settings_for_autoshot(
 fn toggle_settings_panel(
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
+    mut contexts: EguiContexts,
+    mut capture: ResMut<KeybindCaptureState>,
     mut settings: ResMut<GameSettings>,
 ) {
-    if settings.action_just_pressed(ACTION_TOGGLE_SETTINGS, &keys, &mouse_buttons) {
+    let egui_wants_keys = contexts
+        .ctx_mut()
+        .is_ok_and(|ctx| ctx.wants_keyboard_input());
+    if !egui_wants_keys
+        && settings.action_just_pressed(ACTION_TOGGLE_SETTINGS, &keys, &mouse_buttons)
+    {
         settings.open = !settings.open;
+        if !settings.open {
+            cancel_keybind_capture(&mut capture);
+        }
     }
     if settings.open && settings.action_just_pressed(ACTION_CLOSE_PANEL, &keys, &mouse_buttons) {
         settings.open = false;
+        cancel_keybind_capture(&mut capture);
         settings.save();
     }
 }
@@ -1356,6 +1367,11 @@ fn capture_keybind_input(
     }
 }
 
+fn cancel_keybind_capture(capture: &mut KeybindCaptureState) {
+    capture.pending_action = None;
+    capture.duplicate_warning = None;
+}
+
 fn draw_settings_panel(
     mut contexts: EguiContexts,
     mut settings: ResMut<GameSettings>,
@@ -1363,6 +1379,7 @@ fn draw_settings_panel(
     mut capture: ResMut<KeybindCaptureState>,
     bridge: Option<Res<ServerBridge>>,
     mut search_query: Local<String>,
+    mut applied_baseline: Local<Option<GameSettings>>,
 ) {
     if let Some(flag) = settings_open.as_mut() {
         flag.0 = settings.open;
@@ -1370,7 +1387,11 @@ fn draw_settings_panel(
     let Ok(ctx) = contexts.ctx_mut() else { return };
 
     if !settings.open {
+        applied_baseline.take();
         return;
+    }
+    if applied_baseline.is_none() {
+        *applied_baseline = Some(settings.clone());
     }
 
     ui_theme::ensure_theme_applied(ctx);
@@ -1394,7 +1415,7 @@ fn draw_settings_panel(
 
     egui::Area::new(egui::Id::new("settings_docked_shell"))
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Tooltip)
         .show(ctx, |ui| {
             ui_theme::liquid_glass_frame(egui::Margin::same(18), ui_theme::RADIUS_PANEL).show(
                 ui,
@@ -1424,6 +1445,7 @@ fn draw_settings_panel(
                             }
                             ui.add(
                                 egui::TextEdit::singleline(&mut *search_query)
+                                    .id_salt("settings_search")
                                     .desired_width(220.0)
                                     .hint_text("Filter settings..."),
                             );
@@ -1476,7 +1498,14 @@ fn draw_settings_panel(
                     ui.add_space(6.0);
                     ui_theme::hairline(ui);
                     ui.add_space(8.0);
-                    draw_footer(ui, &mut settings, &mut dirty, &mut open);
+                    draw_footer(
+                        ui,
+                        &mut settings,
+                        &mut dirty,
+                        &mut open,
+                        &mut capture,
+                        applied_baseline.as_ref(),
+                    );
                 },
             );
         });
@@ -1541,7 +1570,14 @@ fn draw_settings_page(
     };
 }
 
-fn draw_footer(ui: &mut egui::Ui, settings: &mut GameSettings, dirty: &mut bool, open: &mut bool) {
+fn draw_footer(
+    ui: &mut egui::Ui,
+    settings: &mut GameSettings,
+    dirty: &mut bool,
+    open: &mut bool,
+    capture: &mut KeybindCaptureState,
+    baseline: Option<&GameSettings>,
+) {
     ui.horizontal(|ui| {
         if ui_theme::pill_button(
             ui,
@@ -1562,10 +1598,18 @@ fn draw_footer(ui: &mut egui::Ui, settings: &mut GameSettings, dirty: &mut bool,
         )
         .clicked()
         {
-            let mut reloaded = GameSettings::load();
-            reloaded.open = true;
-            reloaded.active_tab = settings.active_tab;
-            *settings = reloaded;
+            if let Some(base) = baseline {
+                let mut restored = base.clone();
+                restored.open = true;
+                restored.active_tab = settings.active_tab;
+                *settings = restored;
+            } else {
+                let mut reloaded = GameSettings::load();
+                reloaded.open = true;
+                reloaded.active_tab = settings.active_tab;
+                *settings = reloaded;
+            }
+            *dirty = true;
         }
         ui.add_space(6.0);
         if ui_theme::pill_button(
@@ -1592,6 +1636,7 @@ fn draw_footer(ui: &mut egui::Ui, settings: &mut GameSettings, dirty: &mut bool,
             .clicked()
             {
                 *open = false;
+                cancel_keybind_capture(capture);
             }
         });
     });

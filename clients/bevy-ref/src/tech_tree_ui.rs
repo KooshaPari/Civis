@@ -173,10 +173,13 @@ impl Plugin for TechTreeUiPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<TechTreeState>()
             .init_resource::<TechTreeOpen>()
-            .add_systems(Update, toggle_tech_tree)
+            .add_systems(
+                Update,
+                toggle_tech_tree.run_if(crate::menus::in_playing_state),
+            )
             .add_systems(
                 EguiPrimaryContextPass,
-                draw_tech_tree.run_if(in_state(crate::menus::AppState::Playing)),
+                draw_tech_tree.run_if(crate::menus::in_playing_state),
             );
     }
 }

@@ -147,7 +147,7 @@ fn draw_game_laws_panel(mut contexts: EguiContexts, mut open: ResMut<GameLawsOpe
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
     };
-    ui_theme::apply_theme(ctx);
+    ui_theme::ensure_theme_applied(ctx);
 
     let mut is_open = true;
     egui::Window::new("Game Laws")

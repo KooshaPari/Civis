@@ -15,9 +15,9 @@ Build: `CARGO_TARGET_DIR=E:\civis-target-nw`.
 - Validity issues found and fixed:
     - Progress was reported as `n/6` but only four stages were ever emitted. Labels and total now say `n/4`.
     - `find_best_spawn_focus` returned the map centre when no cell passed the lowland filter, which could land in the sea. It now falls back to the highest cell.
-- Not changed: the seed hash and tail mix are deterministic, but the tail hashes raw `sea_level` and `erosion` while generation clamps them. Two specs that differ only outside the clamp range get different tails but identical terrain. Left as is; flag for the UI.
+- Not changed: the seed hash and tail mix are deterministic, but the tail hashes raw `sea_level` and `erosion` while generation clamps them. Two specs that differ only outside the clamp range get different tails but the same water level; the changed tail reseeds the noise, so the terrain can differ. Left as is; flag for the UI.
 
-## Tests added (terrain_gen.rs, 9 new, all pass)
+## Tests added (terrain_gen.rs, 13 new, all pass)
 
 - Bit-identical field for the same spec.
 - Every style (5) and three seeds: relief over 25 m and land fraction in 8% to 92%.
@@ -28,10 +28,14 @@ Build: `CARGO_TARGET_DIR=E:\civis-target-nw`.
 - Text grid normalises metre values and rejects ragged rows.
 - PGM P5 16-bit decodes and detects truncation.
 - OSM import source name and `osm_loaded` status.
+- Seed composition is deterministic and sensitive to settings.
+- Seed parsing accepts a base-only key and a base-plus-tail key.
+- Generated world field has non-trivial relief, rivers, and biomes.
+- PGM P2 ASCII decodes and samples bilinearly.
 
 ## Verification
 
-- `cargo test -p civ-voxel --lib`: 341 passed, 0 failed (log on desk: `C:\Users\koosh\agents\voxel-test.log`).
+- `cargo test -p civ-voxel --lib`: 341 passed, 0 failed at the historical partial-state revision recorded in `C:\Users\koosh\agents\voxel-test.log` (does not verify all 13 checked-in tests at HEAD `339f8bc7`).
 - `cargo check -p civ-bevy-ref`: exit 0. Only manifest-level warnings (`winresource`).
 
 ## Limitations / not done

@@ -669,7 +669,12 @@ fn hf_height_voxels(
     let hills = crate::terrain_gen::fbm2(wx / 48.0 + ox, wz / 48.0 + oz, 2, seed ^ 0x2020) - 0.5;
     let ridge = crate::terrain_gen::ridged_fbm2(px * 4.5, pz * 4.5, 3, seed ^ 0x4040);
     let relief_m = (cont - 0.52) * 96.0 + hills * 14.0 + ridge * 42.0 * (cont - 0.40).max(0.0);
-    sea_level_voxels + (relief_m / base_voxel_m.max(0.25)).round() as i32
+    let scale = if base_voxel_m > 0.0 {
+        base_voxel_m
+    } else {
+        0.25
+    };
+    sea_level_voxels + (relief_m / scale).round() as i32
 }
 
 impl WorldGen for HeightFieldGen {
@@ -688,7 +693,8 @@ impl WorldGen for HeightFieldGen {
                     self.base_voxel_m,
                     sea_level_voxels,
                 );
-                let max_ly = (height - base_y).clamp(-1, CHUNK_EDGE_I32 - 1);
+                let diff = i64::from(height) - i64::from(base_y);
+                let max_ly = diff.clamp(-1, i64::from(CHUNK_EDGE_I32 - 1)) as i32;
                 if max_ly >= 0 {
                     for ly in 0..=(max_ly as usize) {
                         let idx = lx + ly * CHUNK_EDGE + lz * CHUNK_EDGE * CHUNK_EDGE;

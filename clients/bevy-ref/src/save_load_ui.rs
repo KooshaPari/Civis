@@ -8,7 +8,7 @@ use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts, EguiPrimaryContextPass};
 use civ_engine::{
     delete_slot, list_slots, load_from_slot, save_bundle::SaveBundleError, save_to_slot,
-    SaveSlotEntry,
+    CivSaveBundle, SaveSlotEntry,
 };
 
 use crate::sim_bridge::SimState;
@@ -139,7 +139,12 @@ pub fn next_fork_name(source_name: &str, existing: &[SaveSlotEntry]) -> String {
 pub fn fork_save_slot(saves_dir: &Path, source_name: &str) -> Result<String, SaveBundleError> {
     let existing = list_slots(saves_dir)?;
     let fork_name = next_fork_name(source_name, &existing);
-    let loaded = load_from_slot(saves_dir, source_name)?;
+    let dir_path = saves_dir.join(format!("{source_name}.civsave"));
+    let loaded = if CivSaveBundle::is_save_dir(&dir_path) {
+        CivSaveBundle::load_dir(&dir_path)?
+    } else {
+        load_from_slot(saves_dir, source_name)?
+    };
     save_to_slot(saves_dir, &fork_name, &loaded)?;
     Ok(fork_name)
 }
@@ -178,8 +183,8 @@ fn render_save_slot_browser(
             crate::ui_theme::scrim(ui.painter(), rect, 185);
         });
 
-    let shell_w = (screen.width() * 0.62).clamp(520.0, 780.0);
-    let shell_h = (screen.height() * 0.72).clamp(420.0, 620.0);
+    let shell_w = (screen.width() * 0.62).clamp(320.0, 780.0).min(screen.width());
+    let shell_h = (screen.height() * 0.72).clamp(240.0, 620.0).min(screen.height());
 
     egui::Area::new(egui::Id::new("save_load_docked_shell"))
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))

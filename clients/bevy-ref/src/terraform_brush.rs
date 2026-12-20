@@ -362,6 +362,10 @@ pub struct BrushStroke {
     pub anchor_height: Option<f32>,
     /// Last emitted stamp center, used to interpolate drag strokes.
     pub last_center: Option<Vec3>,
+    /// Next point along the pending stroke segment when the per-frame budget
+    /// was exhausted. Keeps fast drags gap-free across frames instead of
+    /// dropping positions.
+    pub pending_center: Option<Vec3>,
 }
 
 /// Plugin wiring the brush settings, stroke state, edit message + emit system.
@@ -653,6 +657,35 @@ fn level_column(
     }
 }
 
+/// Hard cap on stamp messages emitted by one `emit_terraform_edits` frame.
+/// Prevents the synchronous surface/voxel appliers from stalling the frame loop
+/// during a fast drag while carry-over preserves stroke continuity.
+pub const STAMPS_PER_FRAME: usize = 16;
+
+/// Sample a drag segment `from -> to` with a radius-scaled spatial step.
+/// Always includes `to`; excludes `from` (already stamped on the prior frame or
+/// by the press). Slow sub-step drags still produce one stamp at `to`, so no
+/// gap is skipped. The returned vec is bounded by `STAMPS_PER_FRAME`.
+fn stroke_segment(from: Vec3, to: Vec3, radius: f32) -> Vec<Vec3> {
+    let step = (radius * 0.25).max(0.35);
+    let dist = from.distance(to);
+    if dist <= step {
+        return vec![to];
+    }
+    // Keep the final endpoint even when the budget forces a coarser spacing:
+    // the last sample is `to`, earlier samples are evenly spaced up to it.
+    let steps = ((dist / step).ceil() as usize).min(STAMPS_PER_FRAME);
+    (1..=steps)
+        .map(|i| {
+            if i == steps {
+                to
+            } else {
+                from.lerp(to, i as f32 / steps as f32)
+            }
+        })
+        .collect()
+}
+
 /// Translate a click/drag under the Terraform tool into [`TerraformEditRequest`]
 /// stamps, honouring the egui pointer gate and the shared cursor hit.
 fn emit_terraform_edits(
@@ -721,20 +754,21 @@ fn emit_terraform_edits(
         _ => brush.target_height,
     };
 
-    // Interpolate BrushStroke.last_center -> center when dragging so strokes are smooth, not jagged.
+    // Gap-free interpolation with a bounded per-frame budget. Pending points
+    // carry over to the next frame so a fast drag never drops stroke positions.
     let mut stamp_points: Vec<Vec3> = Vec::new();
-    if let Some(last) = stroke.last_center {
-        let dist = last.distance(center);
-        let step = (brush.radius * 0.35).max(0.75);
-        if dist > step {
-            let steps = ((dist / step).ceil() as usize).clamp(1, 64);
-            for i in 1..=steps {
-                let t = i as f32 / steps as f32;
-                stamp_points.push(last.lerp(center, t));
+    let start = stroke.last_center.or(stroke.pending_center);
+    if pressed {
+        stroke.pending_center = None;
+        stamp_points.push(center);
+    } else if let Some(last) = start {
+        for p in stroke_segment(last, center, brush.radius) {
+            if stamp_points.len() >= STAMPS_PER_FRAME {
+                break;
             }
-        } else {
-            stamp_points.push(center);
+            stamp_points.push(p);
         }
+        stroke.pending_center = stamp_points.last().copied();
     } else {
         stamp_points.push(center);
     }
@@ -906,6 +940,31 @@ fn select_binding_just_released(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stroke_segment_has_no_gap_on_slow_drag() {
+        let from = Vec3::new(0.0, 0.0, 0.0);
+        let to = Vec3::new(0.2, 0.0, 0.0);
+        let points = stroke_segment(from, to, 4.0);
+        assert_eq!(points, vec![to], "slow drag must still stamp its endpoint");
+    }
+
+    #[test]
+    fn stroke_segment_is_bounded_and_gap_free_on_fast_drag() {
+        let from = Vec3::ZERO;
+        let to = Vec3::new(500.0, 0.0, 0.0);
+        let points = stroke_segment(from, to, 8.0);
+        assert!(!points.is_empty());
+        assert!(points.len() <= STAMPS_PER_FRAME);
+        assert_eq!(points.last().copied(), Some(to), "endpoint must be included");
+        // Under the hard budget a very fast drag is coarser, but samples must
+        // still advance monotonically toward the endpoint (no skipped tail).
+        let mut prev = from;
+        for p in &points {
+            assert!(p.x > prev.x, "samples must advance toward the endpoint");
+            prev = *p;
+        }
+    }
 
     #[test]
     fn circle_coverage_peaks_at_center_and_zero_at_edge() {

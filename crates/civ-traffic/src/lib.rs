@@ -228,7 +228,7 @@ pub struct Vehicle {
 
 /// Shared, dual-authored infrastructure graph. Both the emergent traffic system
 /// and the freehand placement tools mutate this single structure.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TrafficGraph {
     /// Segments keyed by canonical undirected edge.
     pub segments: BTreeMap<EdgeKey, RoadSegment>,
@@ -257,6 +257,18 @@ pub struct TrafficGraph {
     /// cost. Detailed edge tracking is opt-in via this flag (off by default).
     #[serde(default)]
     pub epoch_only: bool,
+}
+
+/// Semantic graph equality: cache-invalidation bookkeeping (`topology_epoch`,
+/// `dirty_edges`, `epoch_only`) is deliberately excluded. Two graphs with the
+/// same segments, vehicles and thresholds are equal regardless of how traffic
+/// was batched or whether an edge-detail consumer drained its history.
+impl PartialEq for TrafficGraph {
+    fn eq(&self, other: &Self) -> bool {
+        self.segments == other.segments
+            && self.vehicles == other.vehicles
+            && self.thresholds == other.thresholds
+    }
 }
 
 impl TrafficGraph {
@@ -621,5 +633,30 @@ mod tests {
         g.record_traffic(a, c, 1.0);
         assert_eq!(g.topology_epoch(), 3);
         assert_eq!(g.drain_dirty_edges(), vec![EdgeKey::new(a, c)]);
+    }
+
+    /// Graph equality ignores epoch/dirty-edge bookkeeping so batching traffic
+    /// differently or draining edge details does not make identical graphs unequal.
+    #[test]
+    fn graph_equality_ignores_invalidation_bookkeeping() {
+        let mut once = TrafficGraph::new();
+        once.record_traffic(wc(0, 0), wc(1, 0), 40.0);
+
+        let mut batched = TrafficGraph::new();
+        batched.record_traffic(wc(0, 0), wc(1, 0), 7.5);
+        batched.record_traffic(wc(0, 0), wc(1, 0), 7.5);
+        batched.record_traffic(wc(0, 0), wc(1, 0), 25.0);
+
+        assert_eq!(once.segments, batched.segments);
+        assert_ne!(once.topology_epoch, batched.topology_epoch);
+        assert_eq!(once, batched);
+
+        let drained = batched.drain_dirty_edges();
+        assert!(!drained.is_empty());
+        assert_eq!(once, batched);
+
+        // A genuinely different segment set is still unequal.
+        batched.place_segment(wc(2, 0), wc(3, 0), RoadKind::Road);
+        assert_ne!(once, batched);
     }
 }

@@ -292,18 +292,25 @@ impl Plugin for MaterialBrushPlugin {
     }
 }
 
-/// Arm the material brush exactly while `SpawnTool::Terraform` is the active
-/// tool, so selecting the material sub-tools flips on `MaterialPaintArmed` and
-/// any other tool flips it off. Keeps the paint gate in sync with the HUD
-/// palette without the paint system needing to know about the tool enum.
-fn sync_paint_armed_from_tool(
+/// Arm the material brush only while the active tool is the material paint tool.
+///
+/// This must NOT arm during general Terraform sculpting; Terraform and material
+/// paint are mutually exclusive tool modes.
+pub fn sync_paint_armed_from_tool(
     active: Res<crate::spawn_tools::ActiveTool>,
     mut armed: ResMut<MaterialPaintArmed>,
 ) {
-    let want = active.tool == crate::spawn_tools::SpawnTool::Terraform;
+    let want = paint_armed_for_tool(active.tool);
     if armed.0 != want {
         armed.0 = want;
     }
+}
+
+/// Single-select rule: material painting is armed for `PaintMaterial` only.
+/// Every other toolbar tool (including `Terraform`) must disarm the brush so
+/// swatches and terrain sculpting can never be co-selected.
+fn paint_armed_for_tool(tool: crate::spawn_tools::SpawnTool) -> bool {
+    tool == crate::spawn_tools::SpawnTool::PaintMaterial
 }
 
 /// Set the active paint material from the selected Material sub-tool, so picking
@@ -1055,5 +1062,23 @@ mod tests {
         );
         // Did not panic; origin cell painted.
         assert_eq!(grid.get(0, 0, 0), MaterialId(1));
+    }
+
+    #[test]
+    fn paint_armed_only_for_paint_material_tool() {
+        use crate::spawn_tools::SpawnTool;
+        assert!(paint_armed_for_tool(SpawnTool::PaintMaterial));
+        for tool in [
+            SpawnTool::Select,
+            SpawnTool::Terraform,
+            SpawnTool::SpawnCivilian,
+            SpawnTool::SpawnBuilding,
+            SpawnTool::Destroy,
+        ] {
+            assert!(
+                !paint_armed_for_tool(tool),
+                "tool {tool:?} must not leave the material brush armed"
+            );
+        }
     }
 }

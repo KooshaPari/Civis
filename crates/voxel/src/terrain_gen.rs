@@ -833,6 +833,31 @@ impl OsmHeightmapSource {
         let cell_count = w
             .checked_mul(h)
             .ok_or_else(|| "PGM dimensions overflow.".to_string())?;
+        // Validate that the payload can physically fit before allocating: a
+        // tiny untrusted file with a huge header must not request a huge Vec.
+        // P2 needs at least one byte per token; P5 needs one byte per cell, or
+        // two when maxval > 255. Keep the P5 delimiter/CRLF skip before the
+        // binary size check so 16-bit CRLF headers still decode correctly.
+        let expected_bytes = cell_count
+            .checked_mul(if magic == "P5" && maxval > 255 { 2 } else { 1 })
+            .ok_or_else(|| "PGM payload size overflow.".to_string())?;
+        if magic == "P5" {
+            // next_token leaves idx at the header delimiter. PGM specifies one
+            // whitespace byte after the header; a CRLF header leaves CR here and
+            // must skip both bytes, otherwise LF becomes the first pixel.
+            if idx < bytes.len() && bytes[idx] == b'\r' && bytes.get(idx + 1) == Some(&b'\n') {
+                idx += 2;
+            } else if idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+        }
+        if bytes.len().saturating_sub(idx) < expected_bytes {
+            return Err(if magic == "P2" {
+                "Truncated ASCII PGM data.".to_string()
+            } else {
+                "Truncated binary PGM payload.".to_string()
+            });
+        }
         let mut elevations = Vec::with_capacity(cell_count);
         if magic == "P2" {
             for _ in 0..cell_count {
@@ -842,20 +867,6 @@ impl OsmHeightmapSource {
                 elevations.push((val / maxval as f32).clamp(0.0, 1.0));
             }
         } else {
-            // next_token leaves idx at the header delimiter. PGM specifies one
-            // whitespace byte after the header; a CRLF header leaves CR here and
-            // must skip both bytes, otherwise LF becomes the first pixel.
-            if idx < bytes.len() && bytes[idx] == b'\r' && bytes.get(idx + 1) == Some(&b'\n') {
-                idx += 2;
-            } else if idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-                idx += 1;
-            }
-            let expected_bytes = cell_count
-                .checked_mul(if maxval > 255 { 2 } else { 1 })
-                .ok_or_else(|| "PGM payload size overflow.".to_string())?;
-            if bytes.len().saturating_sub(idx) < expected_bytes {
-                return Err("Truncated binary PGM payload.".to_string());
-            }
             if maxval > 255 {
                 for i in 0..cell_count {
                     let hi = u16::from(bytes[idx + i * 2]);
@@ -1860,6 +1871,19 @@ mod pr1652_tests {
     #[test]
     fn pgm_rejects_truncated_payload_before_allocation() {
         assert!(OsmHeightmapSource::from_pgm_bytes(b"P5\n2 2\n255\n\x00", "bad.pgm").is_err());
+        // Large but non-overflowing header with a tiny payload: must return Err
+        // instead of attempting a ~40 GB Vec::with_capacity allocation.
+        assert!(OsmHeightmapSource::from_pgm_bytes(
+            b"P5\n100000 100000\n255\n\x00",
+            "bad.pgm"
+        )
+        .is_err());
+        // Same pre-allocation guard for the ASCII branch (one byte per token).
+        assert!(OsmHeightmapSource::from_pgm_bytes(
+            b"P2\n100000 100000\n255\n1",
+            "bad.pgm"
+        )
+        .is_err());
     }
 
     #[test]

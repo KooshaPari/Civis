@@ -1167,7 +1167,7 @@ pub fn apply_agent_stream_delta(
             tick: delta.header.tick,
             agent_count: u32::try_from(entries.len()).map_err(|_| {
                 AgentStreamBinaryError::LengthMismatch {
-                    expected: entries.len() * AGENT_STREAM_ENTRY_LEN,
+                    expected: u32::MAX as usize * AGENT_STREAM_ENTRY_LEN,
                     actual: entries.len() * AGENT_STREAM_ENTRY_LEN,
                 }
             })?,
@@ -1204,7 +1204,7 @@ pub fn encode_agent_stream_chunked(
                 tick: stream.header.tick,
                 agent_count: u32::try_from(chunk.len()).map_err(|_| {
                     AgentStreamBinaryError::LengthMismatch {
-                        expected: chunk.len() * AGENT_STREAM_ENTRY_LEN,
+                        expected: u32::MAX as usize * AGENT_STREAM_ENTRY_LEN,
                         actual: chunk.len() * AGENT_STREAM_ENTRY_LEN,
                     }
                 })?,
@@ -1235,6 +1235,12 @@ pub fn decode_agent_stream_chunked(
     let mut seen_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for frame in frames {
         let stream = decode_agent_stream_binary(frame)?;
+        if stream.header.agent_count > AGENT_STREAM_MAX_AGENTS {
+            return Err(AgentStreamBinaryError::LengthMismatch {
+                expected: AGENT_STREAM_MAX_AGENTS as usize * AGENT_STREAM_ENTRY_LEN,
+                actual: stream.entries.len() * AGENT_STREAM_ENTRY_LEN,
+            });
+        }
         match combined.as_mut() {
             None => {
                 for entry in &stream.entries {
@@ -1271,7 +1277,7 @@ pub fn decode_agent_stream_chunked(
     });
     combined.header.agent_count = u32::try_from(combined.entries.len()).map_err(|_| {
         AgentStreamBinaryError::LengthMismatch {
-            expected: combined.entries.len() * AGENT_STREAM_ENTRY_LEN,
+            expected: u32::MAX as usize * AGENT_STREAM_ENTRY_LEN,
             actual: combined.entries.len() * AGENT_STREAM_ENTRY_LEN,
         }
     })?;
@@ -2100,6 +2106,49 @@ mod tests {
         assert_eq!(
             decode_agent_stream_chunked(&dup_frames),
             Err(AgentStreamBinaryError::DuplicateAgentId(0))
+        );
+
+        // A hand-crafted frame above the per-frame cap is rejected by the
+        // chunk decoder even though its declared count matches its bytes.
+        let over_cap = AgentStream {
+            header: AgentStreamHeader {
+                tick: 42,
+                agent_count: AGENT_STREAM_MAX_AGENTS + 1,
+                flags: AgentStreamFlags::full_snapshot(),
+                origin: GridOriginI32 { x: 4, y: 5, z: 6 },
+            },
+            entries: (0..=AGENT_STREAM_MAX_AGENTS)
+                .map(|i| AgentStreamEntry {
+                    id: i,
+                    cell_x: 0,
+                    cell_y: 0,
+                    cell_z: 0,
+                })
+                .collect(),
+        };
+        let over_cap_bytes = encode_agent_stream_binary(&over_cap)
+            .expect_err("single-frame encoder must reject over-cap frame");
+        // Rebuild the byte envelope directly: encode rejects the cap, but the
+        // decoder must defend against hand-crafted/foreign frames too.
+        let mut handcrafted = AGENT_STREAM_MAGIC.to_vec();
+        handcrafted.push(AGENT_STREAM_VERSION);
+        handcrafted.push(AgentStreamFlags::full_snapshot().0);
+        handcrafted.extend_from_slice(&(AGENT_STREAM_MAX_AGENTS + 1).to_be_bytes());
+        handcrafted.extend_from_slice(&42u64.to_be_bytes());
+        handcrafted.extend_from_slice(&4i32.to_be_bytes());
+        handcrafted.extend_from_slice(&5i32.to_be_bytes());
+        handcrafted.extend_from_slice(&6i32.to_be_bytes());
+        for i in 0..=AGENT_STREAM_MAX_AGENTS {
+            handcrafted.extend_from_slice(&i.to_be_bytes());
+            handcrafted.extend_from_slice(&[0u8; 6]);
+        }
+        assert!(matches!(over_cap_bytes, AgentStreamBinaryError::LengthMismatch { .. }));
+        assert_eq!(
+            decode_agent_stream_chunked(&[handcrafted]),
+            Err(AgentStreamBinaryError::LengthMismatch {
+                expected: AGENT_STREAM_MAX_AGENTS as usize * AGENT_STREAM_ENTRY_LEN,
+                actual: (AGENT_STREAM_MAX_AGENTS as usize + 1) * AGENT_STREAM_ENTRY_LEN,
+            })
         );
     }
 

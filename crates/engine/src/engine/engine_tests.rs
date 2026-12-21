@@ -4593,8 +4593,6 @@ mod nfr_p_04_tests {
     /// untouched components remaining in their original archetype slot.
     #[test]
     fn phase_military_skips_unchanged_writebacks_but_applies_damage() {
-        use crate::engine::{MilitaryUnit, Position, UnitType};
-
         let mut sim = Simulation::with_seed(77);
         sim.world = hecs::World::new();
         sim.military_phase.movement.cadence_ticks = 0;

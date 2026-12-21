@@ -633,9 +633,10 @@ impl WaterEmitter {
     pub fn step(&self, current_level: i32) -> i32 {
         // Keep the full u32 rate for emitter stepping: eta_ticks() uses the
         // whole rate, so capping it here makes the predicted ETA disagree
-        // with the actual number of step() calls (u32::MAX rate from i32::MIN
-        // needs two steps, not one). The target comparison and the result are
-        // still clamped to the i32 representable range.
+        // with the actual number of step() calls (e.g. source(0, 0,
+        // i32::MAX, u32::MAX) from -1 needed two capped steps while
+        // eta_ticks() reported one). The target comparison and the result
+        // are still clamped to the i32 representable range.
         let rate = i64::from(self.flow_rate);
         match self.kind {
             EmitterKind::Source => {

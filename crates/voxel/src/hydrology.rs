@@ -511,28 +511,24 @@ pub fn predict_basin_equilibrium(
     let mut equilibrium_level = min_floor;
     let mut overflow = false;
     let mut chosen_flooded: u32 = 0;
-    let mut found_signed_level = false;
     for level in min_floor..=spill_level {
         let flooded = basin_cells.iter().filter(|&&i| terrain[i] < level).count() as u32;
         let net = balance.net_volume_per_tick(catchment_cells, flooded);
         if net > 0.0 {
             equilibrium_level = level;
             chosen_flooded = flooded;
-            found_signed_level = true;
             if level == spill_level {
                 overflow = true;
             }
         } else if net < 0.0 {
             // First strictly negative net means evaporation has overtaken precipitation
-            // at/around this level. Continue scanning so a non-monotonic net curve can
-            // still reveal a matching-direction level below the final override.
+            // at/around this level; that crossing is the equilibrium. A net == 0.0 level
+            // is balanced but not a crossing, so scanning continues until a sign change.
             equilibrium_level = level;
             chosen_flooded = flooded;
-            found_signed_level = true;
             break;
         }
     }
-    let _ = found_signed_level;
     if balance.precipitation_per_tick <= 0.0 {
         equilibrium_level = min_floor;
         chosen_flooded = 0;
@@ -674,14 +670,17 @@ impl WaterEmitter {
                 u32::MAX
             };
         }
-        let delta = match self.kind {
-            EmitterKind::Source => (self.target_elevation - current_level).max(0),
-            EmitterKind::Sink => (current_level - self.target_elevation).max(0),
+        // Widen the elevation difference to i64 before subtraction: e.g.
+        // i32::MAX - i32::MIN overflows i32 in debug and wraps in release.
+        let delta: i64 = match self.kind {
+            EmitterKind::Source => (i64::from(self.target_elevation) - i64::from(current_level)).max(0),
+            EmitterKind::Sink => (i64::from(current_level) - i64::from(self.target_elevation)).max(0),
         };
         if delta == 0 {
             0
         } else {
-            ((delta as u32) + self.flow_rate - 1) / self.flow_rate
+            let rate = i64::from(self.flow_rate);
+            u32::try_from((delta + rate - 1) / rate).unwrap_or(u32::MAX)
         }
     }
 }
@@ -897,5 +896,20 @@ mod tests {
         assert_eq!(level3, 1);
         assert_eq!(ticks3, 1);
         assert_eq!(stuck.eta_ticks(1), u32::MAX);
+    }
+
+    #[test]
+    fn eta_ticks_widens_extreme_level_arithmetic() {
+        // i32::MAX - i32::MIN overflows i32; the old `(delta as u32) + rate - 1`
+        // also wraps when delta as u32 approaches u32::MAX. Both must be safe.
+        let source = WaterEmitter::source(0, 0, i32::MAX, 1);
+        assert_eq!(source.eta_ticks(i32::MIN), u32::MAX);
+
+        let sink = WaterEmitter::sink(0, 0, i32::MIN, 1);
+        assert_eq!(sink.eta_ticks(i32::MAX), u32::MAX);
+
+        // Large flow_rate also used to wrap the `+ flow_rate - 1` term in u32.
+        let wide = WaterEmitter::source(0, 0, i32::MAX, u32::MAX);
+        assert_eq!(wide.eta_ticks(0), 1);
     }
 }

@@ -293,8 +293,8 @@ pub fn flow_accumulation_d8(heights: &[i32], width: usize, height: usize) -> D8F
     for z in 0..height {
         for x in 0..width {
             let i = idx(x, z, width);
-            let h0 = heights[i];
-            let mut best: Option<(usize, i32)> = None;
+            let h0 = i64::from(heights[i]);
+            let mut best: Option<(usize, i64)> = None;
             for (dx, dz) in D8_OFFSETS {
                 let nx = x as i32 + dx;
                 let nz = z as i32 + dz;
@@ -302,7 +302,9 @@ pub fn flow_accumulation_d8(heights: &[i32], width: usize, height: usize) -> D8F
                     continue;
                 }
                 let ni = idx(nx as usize, nz as usize, width);
-                let drop = h0 - heights[ni];
+                // Widen both operands before subtracting: h0 - heights[ni] can
+                // overflow i32 at the extremes (e.g. i32::MAX - i32::MIN).
+                let drop = h0 - i64::from(heights[ni]);
                 if drop > 0 {
                     match best {
                         Some((_, best_drop)) if drop <= best_drop => {}
@@ -629,15 +631,18 @@ impl WaterEmitter {
     /// Apply emitter for one tick to a current water surface level.
     #[must_use]
     pub fn step(&self, current_level: i32) -> i32 {
-        // Clamp the rate to the representable positive i32 range: `as i32` would wrap
-        // large u32 rates negative, moving emitters away from their targets.
-        let rate = i32::try_from(self.flow_rate).unwrap_or(i32::MAX);
+        // Keep the full u32 rate for emitter stepping: eta_ticks() uses the
+        // whole rate, so capping it here makes the predicted ETA disagree
+        // with the actual number of step() calls (u32::MAX rate from i32::MIN
+        // needs two steps, not one). The target comparison and the result are
+        // still clamped to the i32 representable range.
+        let rate = i64::from(self.flow_rate);
         match self.kind {
             EmitterKind::Source => {
                 if current_level >= self.target_elevation {
                     current_level
                 } else {
-                    (i64::from(current_level) + i64::from(rate))
+                    (i64::from(current_level) + rate)
                         .min(i64::from(self.target_elevation).clamp(
                             i64::from(i32::MIN),
                             i64::from(i32::MAX),
@@ -649,7 +654,7 @@ impl WaterEmitter {
                 if current_level <= self.target_elevation {
                     current_level
                 } else {
-                    (i64::from(current_level) - i64::from(rate))
+                    (i64::from(current_level) - rate)
                         .max(i64::from(self.target_elevation).clamp(
                             i64::from(i32::MIN),
                             i64::from(i32::MAX),
@@ -812,6 +817,25 @@ mod tests {
     }
 
     #[test]
+    fn flow_accumulation_d8_handles_extreme_i32_heights() {
+        // i32::MAX - i32::MIN overflows i32 (panic in debug, wrap in release).
+        // Widen both operands so the extreme drop is compared as i64. In this
+        // 2x1 grid the high cell (index 0) routes into the low cell (index 1).
+        let heights = [i32::MAX, i32::MIN];
+        let flow = flow_accumulation_d8(&heights, 2, 1);
+        assert_eq!(flow.downstream[0], Some(1));
+        assert_eq!(flow.downstream[1], None);
+        assert_eq!(flow.accumulation, vec![1, 2]);
+
+        // Reverse geometry: the high cell (index 1) routes into the low cell (index 0).
+        let reversed = [i32::MIN, i32::MAX];
+        let flow2 = flow_accumulation_d8(&reversed, 2, 1);
+        assert_eq!(flow2.downstream[0], None);
+        assert_eq!(flow2.downstream[1], Some(0));
+        assert_eq!(flow2.accumulation, vec![2, 1]);
+    }
+
+    #[test]
     fn flow_accumulation_and_basin_fill_prediction() {
         // 5x5 bowl: edges high, center low.
         let width = 5_usize;
@@ -896,6 +920,33 @@ mod tests {
         assert_eq!(level3, 1);
         assert_eq!(ticks3, 1);
         assert_eq!(stuck.eta_ticks(1), u32::MAX);
+    }
+
+    #[test]
+    fn emitter_step_matches_eta_ticks_with_full_u32_rate() {
+        // eta_ticks() uses the full u32 rate. step() must use the same rate so
+        // the ETA prediction matches the actual number of ticks. Before this
+        // fix step() capped the rate at i32::MAX, so this source from -1 needed
+        // two steps while eta_ticks() reported one. With the full u32 rate both
+        // agree on one step (-1 + u32::MAX exceeds i32::MAX, so target clamps).
+        let source = WaterEmitter::source(0, 0, i32::MAX, u32::MAX);
+        assert_eq!(source.eta_ticks(-1), 1);
+        let (level, ticks) = simulate_emitter(-1, &source, 10);
+        assert_eq!(level, i32::MAX);
+        assert_eq!(ticks, 1);
+        assert_eq!(source.step(-1), i32::MAX);
+
+        // Mirror for a sink: full u32 rate also reaches i32::MIN in one step.
+        let sink = WaterEmitter::sink(0, 0, i32::MIN, u32::MAX);
+        assert_eq!(sink.eta_ticks(0), 1);
+        let (level2, ticks2) = simulate_emitter(0, &sink, 10);
+        assert_eq!(level2, i32::MIN);
+        assert_eq!(ticks2, 1);
+        assert_eq!(sink.step(0), i32::MIN);
+
+        // Target clamping still holds for large but representable deltas.
+        assert_eq!(source.step(i32::MAX - 1), i32::MAX);
+        assert_eq!(sink.step(i32::MIN + 1), i32::MIN);
     }
 
     #[test]

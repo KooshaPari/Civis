@@ -390,7 +390,7 @@ impl Simulation {
         for (_, building) in self.world.query::<&Building>().iter() {
             match building.building_type {
                 BuildingType::Farm => {
-                    food += Fixed::from_num(1);
+                    food += Fixed::from_num(60);
                 }
                 BuildingType::Mine => {
                     metal += Fixed::from_num(1);

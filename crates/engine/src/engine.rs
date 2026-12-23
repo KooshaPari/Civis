@@ -1249,7 +1249,14 @@ impl Simulation {
             elders: 0,
             dead: 0,
         };
-        let state = WorldState::default();
+        let state = WorldState {
+            population: civilian_count,
+            resources: Resources {
+                food: Self::starting_food(civilian_count),
+                ..Resources::default()
+            },
+            ..Default::default()
+        };
 
         Self {
             current_tick: 0,

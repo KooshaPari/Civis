@@ -645,44 +645,55 @@ pub struct HeightFieldGen {
     pub sea_level_m: f32,
 }
 
-fn hf_mix64(mut x: u64) -> u64 {
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
-fn hf_hash2(seed: u64, x: i32, z: i32) -> u32 {
-    let x = x as u64;
-    let z = z as u64;
-    hf_mix64(seed ^ x.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ z.wrapping_mul(0xbf58_476d_1ce4_e5b9))
-        as u32
-}
-
-fn hf_height_voxels(seed: u64, world_x: i32, world_z: i32, sea_level_voxels: i32) -> i32 {
-    let coarse = (hf_hash2(seed, world_x >> 2, world_z >> 2) & 0xff) as i32 - 128;
-    let fine = (hf_hash2(seed ^ 0xA5A5_A5A5_A5A5_A5A5, world_x, world_z) & 0x1f) as i32 - 16;
-    sea_level_voxels + coarse / 2 + fine / 4
+fn hf_height_voxels(
+    seed: u64,
+    world_x: i32,
+    world_z: i32,
+    base_voxel_m: f32,
+    sea_level_voxels: i32,
+) -> i32 {
+    let wx = world_x as f32 * base_voxel_m;
+    let wz = world_z as f32 * base_voxel_m;
+    // Sample continuous multi-kilometer continental terrain with local hill detail
+    // so streaming worlds have smooth coastlines, mountain chains, and rolling valleys.
+    let ox = ((seed & 0xFFFF) as f32) * 0.017;
+    let oz = (((seed >> 16) & 0xFFFF) as f32) * 0.019;
+    let scale = 1.0 / 1_200.0;
+    let sx = wx * scale + ox;
+    let sz = wz * scale + oz;
+    let warp_x = crate::terrain_gen::fbm2(sx * 1.4 + 2.3, sz * 1.4 + 7.1, 2, seed ^ 0xA11CE) - 0.5;
+    let warp_z = crate::terrain_gen::fbm2(sx * 1.4 + 9.4, sz * 1.4 + 1.8, 2, seed ^ 0xB22DF) - 0.5;
+    let px = sx + warp_x * 0.40;
+    let pz = sz + warp_z * 0.40;
+    let cont = crate::terrain_gen::fbm2(px * 2.2, pz * 2.2, 3, seed ^ 0x1010);
+    let hills = crate::terrain_gen::fbm2(wx / 48.0 + ox, wz / 48.0 + oz, 2, seed ^ 0x2020) - 0.5;
+    let ridge = crate::terrain_gen::ridged_fbm2(px * 4.5, pz * 4.5, 3, seed ^ 0x4040);
+    let relief_m = (cont - 0.52) * 96.0 + hills * 14.0 + ridge * 42.0 * (cont - 0.40).max(0.0);
+    sea_level_voxels + (relief_m / base_voxel_m.max(0.25)).round() as i32
 }
 
 impl WorldGen for HeightFieldGen {
     fn generate(&self, coord: ChunkCoord) -> Chunk<MaterialId> {
         let sea_level_voxels = (self.sea_level_m / self.base_voxel_m).round() as i32;
         let mut voxels = vec![MaterialId(0); CHUNK_VOXELS];
+        let base_y = coord.cy * CHUNK_EDGE_I32;
         for lz in 0..CHUNK_EDGE {
-            for ly in 0..CHUNK_EDGE {
-                for lx in 0..CHUNK_EDGE {
-                    let world_x = coord.cx * CHUNK_EDGE_I32 + lx as i32;
-                    let world_y = coord.cy * CHUNK_EDGE_I32 + ly as i32;
-                    let world_z = coord.cz * CHUNK_EDGE_I32 + lz as i32;
-                    let height = hf_height_voxels(self.seed, world_x, world_z, sea_level_voxels);
-                    let idx = lx + ly * CHUNK_EDGE + lz * CHUNK_EDGE * CHUNK_EDGE;
-                    voxels[idx] = if world_y <= height {
-                        MaterialId(1)
-                    } else {
-                        MaterialId(0)
-                    };
+            let world_z = coord.cz * CHUNK_EDGE_I32 + lz as i32;
+            for lx in 0..CHUNK_EDGE {
+                let world_x = coord.cx * CHUNK_EDGE_I32 + lx as i32;
+                let height = hf_height_voxels(
+                    self.seed,
+                    world_x,
+                    world_z,
+                    self.base_voxel_m,
+                    sea_level_voxels,
+                );
+                let max_ly = height.saturating_sub(base_y).clamp(-1, CHUNK_EDGE_I32 - 1);
+                if max_ly >= 0 {
+                    for ly in 0..=(max_ly as usize) {
+                        let idx = lx + ly * CHUNK_EDGE + lz * CHUNK_EDGE * CHUNK_EDGE;
+                        voxels[idx] = MaterialId(1);
+                    }
                 }
             }
         }

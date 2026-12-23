@@ -220,7 +220,7 @@ mod plugin {
                 // egui draw MUST run on EguiPrimaryContextPass (no fonts on Update).
                 .add_systems(
                     bevy_egui::EguiPrimaryContextPass,
-                    draw_hover_tooltip.run_if(crate::menus::in_game),
+                    draw_hover_tooltip.run_if(in_state(crate::menus::AppState::Playing)),
                 );
         }
     }

@@ -950,8 +950,8 @@ impl Keybind {
 fn default_keybinds() -> Vec<Keybind> {
     vec![
         Keybind::new(ACTION_TOGGLE_SETTINGS, KeyBinding::Key(KeyCode::KeyO)),
-        Keybind::new(ACTION_TOGGLE_DIPLOMACY, KeyBinding::Key(KeyCode::KeyG)),
-        Keybind::new(ACTION_TOGGLE_TECH_TREE, KeyBinding::Key(KeyCode::KeyT)),
+        Keybind::new(ACTION_TOGGLE_DIPLOMACY, KeyBinding::Key(KeyCode::F6)),
+        Keybind::new(ACTION_TOGGLE_TECH_TREE, KeyBinding::Key(KeyCode::F5)),
         Keybind::new(ACTION_TOGGLE_MAP, KeyBinding::Key(KeyCode::KeyM)),
         // Space = pause/resume; Esc still closes panels / toggles overlay via menus.
         Keybind::new(ACTION_PAUSE_SIM, KeyBinding::Key(KeyCode::Space)),
@@ -1266,10 +1266,7 @@ impl Plugin for SettingsPlugin {
             .insert_resource(KeybindCaptureState::default())
             .add_systems(Update, (open_settings_for_autoshot, toggle_settings_panel))
             .add_systems(Update, capture_keybind_input)
-            .add_systems(
-                EguiPrimaryContextPass,
-                draw_settings_panel.run_if(crate::menus::in_playing),
-            );
+            .add_systems(EguiPrimaryContextPass, draw_settings_panel);
         #[cfg(feature = "audio")]
         app.add_systems(Update, sync_audio_settings);
     }
@@ -1362,68 +1359,135 @@ fn capture_keybind_input(
 fn draw_settings_panel(
     mut contexts: EguiContexts,
     mut settings: ResMut<GameSettings>,
+    mut settings_open: Option<ResMut<crate::menus::SettingsOpen>>,
     mut capture: ResMut<KeybindCaptureState>,
     bridge: Option<Res<ServerBridge>>,
+    mut search_query: Local<String>,
 ) {
+    if let Some(flag) = settings_open.as_mut() {
+        flag.0 = settings.open;
+    }
     let Ok(ctx) = contexts.ctx_mut() else { return };
 
     if !settings.open {
         return;
     }
 
-    ui_theme::apply_theme(ctx);
+    ui_theme::ensure_theme_applied(ctx);
     let mut open = settings.open;
     let mut dirty = false;
 
-    egui::Window::new("\u{2699} Settings")
-        .open(&mut open)
-        .default_size(egui::vec2(920.0, 640.0))
-        .min_size(egui::vec2(720.0, 480.0))
-        .resizable(true)
-        .collapsible(false)
-        .frame(ui_theme::liquid_glass_frame(egui::Margin::same(14), 14))
+    let screen = ctx.content_rect();
+    // Full-viewport scrim backdrop
+    egui::Area::new(egui::Id::new("settings_docked_backdrop"))
+        .fixed_pos(screen.min)
+        .order(egui::Order::Foreground)
+        .interactable(true)
         .show(ctx, |ui| {
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(168.0, ui.available_height().max(420.0)),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui_theme::scrim(ui.painter(), rect, 185);
+        });
+
+    let shell_w = (screen.width() * 0.86).clamp(720.0, 1120.0);
+    let shell_h = (screen.height() * 0.84).clamp(500.0, 760.0);
+    let body_h = (shell_h - 138.0).max(320.0);
+
+    egui::Area::new(egui::Id::new("settings_docked_shell"))
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            ui_theme::liquid_glass_frame(egui::Margin::same(18), ui_theme::RADIUS_PANEL)
+                .show(ui, |ui| {
+                    ui.set_min_size(egui::vec2(shell_w, shell_h));
+                    ui.set_max_size(egui::vec2(shell_w, shell_h));
+
+                    // Top header bar with title + search filter
+                    ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new("OPTIONS")
-                                .size(12.0)
-                                .color(ui_theme::DIM)
+                            egui::RichText::new("\u{2699}  SETTINGS")
+                                .size(18.0)
+                                .color(ui_theme::KC_ACCENT)
                                 .strong(),
                         );
-                        ui.add_space(8.0);
-                        dirty = draw_settings_tabs(ui, &mut settings.active_tab);
-                    },
-                );
-                ui.separator();
-                ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), ui.available_height().max(420.0)),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                draw_settings_page(
-                                    ui,
-                                    &mut settings,
-                                    &mut capture,
-                                    &mut dirty,
-                                    bridge.as_deref(),
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if !search_query.is_empty()
+                                    && ui_theme::pill_button(
+                                        ui,
+                                        "Clear",
+                                        ui_theme::PillVariant::Ghost,
+                                        egui::vec2(56.0, 28.0),
+                                    )
+                                    .clicked()
+                                {
+                                    search_query.clear();
+                                }
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut *search_query)
+                                        .desired_width(220.0)
+                                        .hint_text("Filter settings..."),
                                 );
-                            });
-                    },
-                );
-            });
-            ui_theme::hairline(ui);
-            draw_footer(ui, &mut settings, &mut dirty);
+                            },
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui_theme::hairline(ui);
+                    ui.add_space(6.0);
+
+                    // Left nav rail + right scrollable content
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(184.0, body_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.label(
+                                    egui::RichText::new("CATEGORIES")
+                                        .size(11.0)
+                                        .color(ui_theme::DIM)
+                                        .strong(),
+                                );
+                                ui.add_space(8.0);
+                                dirty |= draw_settings_tabs(
+                                    ui,
+                                    &mut settings.active_tab,
+                                    search_query.trim(),
+                                );
+                            },
+                        );
+                        ui.separator();
+                        ui.allocate_ui_with_layout(
+                            egui::vec2((shell_w - 224.0).max(460.0), body_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                egui::ScrollArea::vertical()
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        draw_settings_page(
+                                            ui,
+                                            &mut settings,
+                                            &mut capture,
+                                            &mut dirty,
+                                            bridge.as_deref(),
+                                        );
+                                    });
+                            },
+                        );
+                    });
+
+                    ui.add_space(6.0);
+                    ui_theme::hairline(ui);
+                    ui.add_space(8.0);
+                    draw_footer(ui, &mut settings, &mut dirty, &mut open);
+                });
         });
 
     if !open {
         settings.open = false;
         dirty = true;
+    }
+    if let Some(flag) = settings_open.as_mut() {
+        flag.0 = settings.open;
     }
 
     if dirty {
@@ -1441,30 +1505,22 @@ fn draw_settings_panel(
     }
 }
 
-fn draw_settings_tabs(ui: &mut egui::Ui, active_tab: &mut SettingsTab) -> bool {
+fn draw_settings_tabs(
+    ui: &mut egui::Ui,
+    active_tab: &mut SettingsTab,
+    filter: &str,
+) -> bool {
     let mut changed = false;
+    let needle = filter.to_ascii_lowercase();
     for tab in SettingsTab::ALL {
+        let label = tab.label();
+        if !needle.is_empty() && !label.to_ascii_lowercase().contains(&needle) {
+            continue;
+        }
         let selected = *active_tab == tab;
-        let fill = if selected {
-            ui_theme::ACCENT.gamma_multiply(0.22)
-        } else {
-            egui::Color32::TRANSPARENT
-        };
-        let label = egui::RichText::new(tab.label())
-            .color(if selected {
-                ui_theme::ACCENT
-            } else {
-                ui_theme::TEXT
-            })
-            .strong()
-            .size(14.0);
-        let response = ui.add_sized(
-            egui::vec2(156.0, 36.0),
-            egui::Button::new(label)
-                .fill(fill)
-                .corner_radius(egui::CornerRadius::same(6)),
-        );
-        if response.clicked() {
+        if ui_theme::tab_rail_item(ui, ("settings_tab", label), "", label, None, selected)
+            .clicked()
+        {
             *active_tab = tab;
             changed = true;
         }
@@ -1491,17 +1547,64 @@ fn draw_settings_page(
     };
 }
 
-fn draw_footer(ui: &mut egui::Ui, settings: &mut GameSettings, dirty: &mut bool) {
+fn draw_footer(
+    ui: &mut egui::Ui,
+    settings: &mut GameSettings,
+    dirty: &mut bool,
+    open: &mut bool,
+) {
     ui.horizontal(|ui| {
-        if ui.button("Save").clicked() {
+        if ui_theme::pill_button(
+            ui,
+            "Apply",
+            ui_theme::PillVariant::Primary,
+            egui::vec2(96.0, 34.0),
+        )
+        .clicked()
+        {
             *dirty = true;
         }
-        if ui.button("Reset to Defaults").clicked() {
+        ui.add_space(6.0);
+        if ui_theme::pill_button(
+            ui,
+            "Revert",
+            ui_theme::PillVariant::Secondary,
+            egui::vec2(96.0, 34.0),
+        )
+        .clicked()
+        {
+            let mut reloaded = GameSettings::load();
+            reloaded.open = true;
+            reloaded.active_tab = settings.active_tab;
+            *settings = reloaded;
+        }
+        ui.add_space(6.0);
+        if ui_theme::pill_button(
+            ui,
+            "Defaults",
+            ui_theme::PillVariant::Danger,
+            egui::vec2(104.0, 34.0),
+        )
+        .clicked()
+        {
             let mut def = GameSettings::default();
             def.open = true;
+            def.active_tab = settings.active_tab;
             *settings = def;
             *dirty = true;
         }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui_theme::pill_button(
+                ui,
+                "Back",
+                ui_theme::PillVariant::Secondary,
+                egui::vec2(96.0, 34.0),
+            )
+            .clicked()
+            {
+                *open = false;
+            }
+        });
     });
 }
 
@@ -1614,45 +1717,26 @@ fn graphics_tab(ui: &mut egui::Ui, g: &mut GraphicsSettings) -> bool {
 }
 
 fn graphics_quality_preset_row(ui: &mut egui::Ui, g: &mut GraphicsSettings) -> bool {
-    let mut changed = false;
     let mut preset = g.quality;
+    let mut changed = false;
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Quality preset").color(ui_theme::DIM));
-        changed |= ui
-            .selectable_value(&mut preset, QualityPreset::Low, QualityPreset::Low.label())
-            .changed();
-        changed |= ui
-            .selectable_value(
-                &mut preset,
-                QualityPreset::Medium,
-                QualityPreset::Medium.label(),
-            )
-            .changed();
-        changed |= ui
-            .selectable_value(
-                &mut preset,
-                QualityPreset::High,
-                QualityPreset::High.label(),
-            )
-            .changed();
-        changed |= ui
-            .selectable_value(
-                &mut preset,
-                QualityPreset::Ultra,
-                QualityPreset::Ultra.label(),
-            )
-            .changed();
-        changed |= ui
-            .selectable_value(
-                &mut preset,
-                QualityPreset::Custom,
-                QualityPreset::Custom.label(),
-            )
-            .changed();
+        ui.add_space(8.0);
+        changed = ui_theme::segmented_control(
+            ui,
+            "gfx_quality_preset_seg",
+            &mut preset,
+            &[
+                (QualityPreset::Low, "Low"),
+                (QualityPreset::Medium, "Medium"),
+                (QualityPreset::High, "High"),
+                (QualityPreset::Ultra, "Ultra"),
+                (QualityPreset::Custom, "Custom"),
+            ],
+        );
     });
-    if preset != g.quality {
+    if changed {
         g.apply_preset(preset);
-        changed = true;
     }
     changed
 }
@@ -2337,7 +2421,7 @@ mod tests {
     fn duplicate_binding_detection_and_rebind_flow() {
         let mut s = GameSettings::default();
         assert_eq!(
-            s.duplicate_binding("Toggle Settings", KeyBinding::Key(KeyCode::KeyG)),
+            s.duplicate_binding("Toggle Settings", KeyBinding::Key(KeyCode::F6)),
             Some("Toggle Diplomacy".into())
         );
         assert_eq!(

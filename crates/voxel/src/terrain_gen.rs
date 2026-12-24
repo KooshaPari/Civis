@@ -844,15 +844,19 @@ impl OsmHeightmapSource {
         let sample_count = w
             .checked_mul(h)
             .ok_or_else(|| "PGM dimensions overflow.".to_string())?;
-        let mut elevations = Vec::with_capacity(sample_count);
-        if magic == "P2" {
-            for _ in 0..sample_count {
-                let val: f32 = next_token(bytes, &mut idx)
-                    .and_then(|s| s.parse().ok())
-                    .ok_or_else(|| "Truncated ASCII PGM data.".to_string())?;
-                elevations.push((val / maxval as f32).clamp(0.0, 1.0));
-            }
-        } else {
+        // Validate payload size before allocating: a tiny untrusted file with a
+        // huge header must not request a huge Vec. P2 needs at least one byte
+        // per token; P5 needs one byte per cell, or two when maxval > 255.
+        let expected_bytes = sample_count
+            .checked_mul(if magic == "P2" {
+                1
+            } else if maxval > 255 {
+                2
+            } else {
+                1
+            })
+            .ok_or_else(|| "PGM payload size overflow.".to_string())?;
+        if magic == "P5" {
             // Next token left the first separator byte unconsumed. Consume one
             // separator byte, then a trailing LF for CRLF, so a whitespace-valued
             // first pixel is preserved.
@@ -862,15 +866,23 @@ impl OsmHeightmapSource {
                     idx += 1;
                 }
             }
-            let expected_bytes = if maxval > 255 {
-                sample_count.checked_mul(2)
+        }
+        if bytes.len().saturating_sub(idx) < expected_bytes {
+            return Err(if magic == "P2" {
+                "Truncated ASCII PGM data.".to_string()
             } else {
-                Some(sample_count)
+                "Truncated binary PGM payload.".to_string()
+            });
+        }
+        let mut elevations = Vec::with_capacity(sample_count);
+        if magic == "P2" {
+            for _ in 0..sample_count {
+                let val: f32 = next_token(bytes, &mut idx)
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| "Truncated ASCII PGM data.".to_string())?;
+                elevations.push((val / maxval as f32).clamp(0.0, 1.0));
             }
-            .ok_or_else(|| "PGM byte count overflow.".to_string())?;
-            if bytes.len().saturating_sub(idx) < expected_bytes {
-                return Err("Truncated binary PGM payload.".to_string());
-            }
+        } else {
             if maxval > 255 {
                 for i in 0..sample_count {
                     let hi = u16::from(bytes[idx + i * 2]);
@@ -1933,3 +1945,4 @@ mod tests {
         assert!(f.summary.status_message.contains("real.pgm"));
     }
 }
+

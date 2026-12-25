@@ -34,6 +34,7 @@ pub mod brush;
 pub use brush::{default_material_for_op, stamp_footprint, BrushReceipt, BrushShape, BrushStamp};
 pub mod fluid_ca;
 pub mod hud;
+pub mod hydrology;
 pub mod lod;
 pub mod material;
 pub use material::{

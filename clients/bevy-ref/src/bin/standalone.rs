@@ -16,9 +16,12 @@ use civ_bevy_ref::ocean::OceanPlugin;
 #[cfg(feature = "egui")]
 use civ_bevy_ref::settings_ui::{AntiAliasing, GameSettings, SettingsPlugin};
 use civ_bevy_ref::{
-    atmosphere::{animate_water, setup_atmosphere, update_lighting, DayNightCycle, WaterSurface},
+    atmosphere::{
+        animate_water, attach_camera_atmosphere, setup_atmosphere, update_lighting, DayNightCycle,
+        WaterSurface,
+    },
     camera::{camera_input, update_camera, CameraRig},
-    decorations::spawn_decorations,
+    decorations::{animate_foliage_wind, spawn_decorations},
     gpu_features::GpuFeaturesPlugin,
     live_attach::LiveAttachPlugin,
     native_backend::native_render_plugin,
@@ -126,7 +129,7 @@ fn main() {
         )
         .add_systems(
             Update,
-            (camera_input, update_camera, animate_water, update_lighting),
+            (attach_camera_atmosphere, camera_input, update_camera, animate_water, update_lighting, animate_foliage_wind),
         );
     #[cfg(feature = "egui")]
     {
@@ -408,18 +411,28 @@ fn setup_sandbox_terrain(
 fn setup_sandbox_terrain(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let terrain = terrain_mesh();
+    let terrain_mat = civ_bevy_ref::pbr_materials::procedural_pom_material(
+        &mut images,
+        &mut materials,
+        civ_bevy_ref::pbr_materials::ProceduralSurfaceKind::Terrain,
+    );
     commands.spawn((
         Mesh3d(meshes.add(terrain)),
         civ_bevy_ref::menus::LocalTerrainReady,
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgb(0.45, 0.62, 0.38),
-            perceptual_roughness: 0.95,
-            ..default()
-        })),
+        MeshMaterial3d(terrain_mat),
         Transform::from_xyz(0.0, 0.0, 0.0),
+    ));
+
+    // Flat dark bedrock underside with emissive lava veins.
+    let bedrock_mat = civ_bevy_ref::terrain::bedrock_underside_material(&mut images, &mut materials);
+    commands.spawn((
+        Mesh3d(meshes.add(civ_bevy_ref::terrain::bedrock_underside_mesh())),
+        MeshMaterial3d(bedrock_mat),
+        Transform::IDENTITY,
     ));
 
     spawn_sandbox_water(&mut commands, &mut meshes, &mut materials);

@@ -279,7 +279,7 @@ impl Plugin for MaterialBrushPlugin {
             // context has no fonts yet and panics ("No fonts available").
             .add_systems(
                 bevy_egui::EguiPrimaryContextPass,
-                material_palette_panel.run_if(crate::menus::in_game),
+                material_palette_panel.run_if(in_state(crate::menus::AppState::Playing)),
             );
 
         // Material sub-tool → painted material sync (HUD-driven; egui only).

@@ -9,17 +9,17 @@ use bevy::math::primitives::Circle;
 use bevy::prelude::*;
 
 #[cfg(feature = "models")]
-use crate::gltf_models::{actor_scene, building_scene, ModelOrPrimitive};
+use crate::gltf_models::{ModelOrPrimitive, actor_scene, building_scene};
 use crate::live_ground::ChunkVoxelCache;
 use crate::live_stream::{LiveBridge, LiveStreamScene, ServerBridge};
 use crate::minimap::MinimapCamera;
 #[cfg(feature = "egui")]
+use crate::settings_ui::ACTION_SELECT_OR_PICK;
+#[cfg(feature = "egui")]
 pub(crate) use crate::settings_ui::GameSettings;
 #[cfg(feature = "egui")]
 pub(crate) use crate::settings_ui::KeyBinding;
-#[cfg(feature = "egui")]
-use crate::settings_ui::ACTION_SELECT_OR_PICK;
-use crate::terrain::{terrain_height, WORLD_SIZE};
+use crate::terrain::{WORLD_SIZE, terrain_height};
 #[cfg(feature = "voxel")]
 use crate::voxel_sim::VoxelSimState;
 use crate::ws_client::RpcTicket;
@@ -914,7 +914,7 @@ fn handle_spawn_tool_clicks(
 
     let select_pressed =
         select_action_binding(settings.as_deref()).is_just_pressed(&keys, &buttons);
-    if !select_pressed {
+    if !select_pressed || crate::camera::camera_gesture_owned() {
         return;
     }
     let Some(position) = marker.position else {
@@ -1434,11 +1434,13 @@ mod tests {
         assert!(success.contains("awaiting a world update"));
         assert!(!success.contains("resume if paused"));
         assert!(!success.contains("airport"));
-        assert!(building_placement_feedback(
-            BuildingSpawnKind::CityCenter,
-            Err("Forbidden: operator required".into())
-        )
-        .contains("Forbidden"));
+        assert!(
+            building_placement_feedback(
+                BuildingSpawnKind::CityCenter,
+                Err("Forbidden: operator required".into())
+            )
+            .contains("Forbidden")
+        );
     }
 
     #[cfg(feature = "egui")]
@@ -1545,12 +1547,13 @@ mod tests {
             serde_json::from_str(&requests.try_recv().expect("terraform request")).unwrap();
         let id = request["id"].as_u64().expect("request ticket id");
         assert_eq!(request["method"], "sim.terraform_extent");
-        assert!(app
-            .world()
-            .resource::<crate::event_feed::EventFeed>()
-            .events
-            .iter()
-            .any(|event| event.text.contains(&format!("terraform rpc #{id} sent"))));
+        assert!(
+            app.world()
+                .resource::<crate::event_feed::EventFeed>()
+                .events
+                .iter()
+                .any(|event| event.text.contains(&format!("terraform rpc #{id} sent")))
+        );
 
         app.world()
             .resource::<LiveBridge>()
@@ -1568,17 +1571,19 @@ mod tests {
             .client
             .test_complete_rpc(id, Ok(serde_json::json!({ "ok": true, "writes": 49 })));
         app.update();
-        assert!(app
-            .world()
-            .resource::<PendingTerrainStamps>()
-            .tickets
-            .is_empty());
-        assert!(app
-            .world()
-            .resource::<crate::event_feed::EventFeed>()
-            .events
-            .iter()
-            .any(|event| event.text == "Server applied terrain disk: 49 voxel writes"));
+        assert!(
+            app.world()
+                .resource::<PendingTerrainStamps>()
+                .tickets
+                .is_empty()
+        );
+        assert!(
+            app.world()
+                .resource::<crate::event_feed::EventFeed>()
+                .events
+                .iter()
+                .any(|event| event.text == "Server applied terrain disk: 49 voxel writes")
+        );
     }
 
     #[cfg(feature = "egui")]
@@ -1600,12 +1605,13 @@ mod tests {
                 .len(),
             0
         );
-        assert!(!app
-            .world()
-            .resource::<crate::event_feed::EventFeed>()
-            .events
-            .iter()
-            .any(|event| event.text.contains("Server created")));
+        assert!(
+            !app.world()
+                .resource::<crate::event_feed::EventFeed>()
+                .events
+                .iter()
+                .any(|event| event.text.contains("Server created"))
+        );
         let id = request["id"].as_u64().unwrap();
         app.world()
             .resource::<LiveBridge>()
@@ -1630,17 +1636,19 @@ mod tests {
                 Ok(serde_json::json!({"accepted":true,"ok":true,"kind":"airport","entity_id":7})),
             );
         app.update();
-        assert!(app
-            .world()
-            .resource::<PendingBuildingPlacements>()
-            .tickets
-            .is_empty());
-        assert!(app
-            .world()
-            .resource::<crate::event_feed::EventFeed>()
-            .events
-            .iter()
-            .any(|event| event.text.contains("Server created City Center")));
+        assert!(
+            app.world()
+                .resource::<PendingBuildingPlacements>()
+                .tickets
+                .is_empty()
+        );
+        assert!(
+            app.world()
+                .resource::<crate::event_feed::EventFeed>()
+                .events
+                .iter()
+                .any(|event| event.text.contains("Server created City Center"))
+        );
         assert!(requests.try_recv().is_err());
     }
 
@@ -1658,18 +1666,20 @@ mod tests {
         assert!(legacy.try_recv().is_err());
         let feed = app.world().resource::<crate::event_feed::EventFeed>();
         assert_eq!(feed.events.len(), 1);
-        assert!(feed
-            .events
-            .front()
-            .unwrap()
-            .text
-            .contains("SpawnBuilding not sent"));
-        assert!(feed
-            .events
-            .front()
-            .unwrap()
-            .text
-            .contains("streamed terrain cache is empty (0 chunks)"));
+        assert!(
+            feed.events
+                .front()
+                .unwrap()
+                .text
+                .contains("SpawnBuilding not sent")
+        );
+        assert!(
+            feed.events
+                .front()
+                .unwrap()
+                .text
+                .contains("streamed terrain cache is empty (0 chunks)")
+        );
 
         app.world_mut()
             .resource_mut::<ButtonInput<MouseButton>>()
@@ -1720,18 +1730,20 @@ mod tests {
             .tickets[0]
             .2 = std::time::Instant::now() - std::time::Duration::from_secs(11);
         app.update();
-        assert!(app
-            .world()
-            .resource::<PendingBuildingPlacements>()
-            .tickets
-            .is_empty());
+        assert!(
+            app.world()
+                .resource::<PendingBuildingPlacements>()
+                .tickets
+                .is_empty()
+        );
         assert!(requests.try_recv().is_err());
-        assert!(app
-            .world()
-            .resource::<crate::event_feed::EventFeed>()
-            .events
-            .iter()
-            .any(|event| event.text.contains("result is unknown")));
+        assert!(
+            app.world()
+                .resource::<crate::event_feed::EventFeed>()
+                .events
+                .iter()
+                .any(|event| event.text.contains("result is unknown"))
+        );
     }
 
     #[cfg(feature = "egui")]
@@ -1748,12 +1760,13 @@ mod tests {
                 .len(),
             0
         );
-        assert!(app
-            .world()
-            .resource::<crate::event_feed::EventFeed>()
-            .events
-            .iter()
-            .any(|event| event.text.contains("connection unavailable")));
+        assert!(
+            app.world()
+                .resource::<crate::event_feed::EventFeed>()
+                .events
+                .iter()
+                .any(|event| event.text.contains("connection unavailable"))
+        );
 
         let (mut app, requests, _) = building_test_app(crate::AttachMode::Server);
         app.update();
@@ -1770,25 +1783,28 @@ mod tests {
                 Err("Forbidden: operator required".to_string()),
             );
         app.update();
-        assert!(app
-            .world()
-            .resource::<PendingBuildingPlacements>()
-            .tickets
-            .is_empty());
-        assert!(app
-            .world()
-            .resource::<crate::event_feed::EventFeed>()
-            .events
-            .iter()
-            .any(|event| event
-                .text
-                .contains("City Center placement failed: Forbidden")));
-        assert!(!app
-            .world()
-            .resource::<crate::event_feed::EventFeed>()
-            .events
-            .iter()
-            .any(|event| event.text.contains("Server created")));
+        assert!(
+            app.world()
+                .resource::<PendingBuildingPlacements>()
+                .tickets
+                .is_empty()
+        );
+        assert!(
+            app.world()
+                .resource::<crate::event_feed::EventFeed>()
+                .events
+                .iter()
+                .any(|event| event
+                    .text
+                    .contains("City Center placement failed: Forbidden"))
+        );
+        assert!(
+            !app.world()
+                .resource::<crate::event_feed::EventFeed>()
+                .events
+                .iter()
+                .any(|event| event.text.contains("Server created"))
+        );
     }
 
     #[test]

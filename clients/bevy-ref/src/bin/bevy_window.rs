@@ -8,7 +8,9 @@ use bevy::ui::{FocusPolicy, RelativeCursorPosition};
 use bevy_egui::{egui, EguiContexts};
 #[cfg(feature = "models")]
 use civ_bevy_ref::animation::ActorAnimationPlugin;
-use civ_bevy_ref::atmosphere::{animate_water, setup_atmosphere, update_lighting};
+use civ_bevy_ref::atmosphere::{
+    animate_water, log_startup_lighting, setup_atmosphere, update_lighting, MoonLight,
+};
 #[cfg(feature = "egui")]
 use civ_bevy_ref::diplomacy_ui::{DiplomacyBridge, DiplomacyUiPlugin};
 #[cfg(feature = "models")]
@@ -279,7 +281,14 @@ fn main() {
         .insert_resource(ScenePresentation::default())
         .insert_resource(DebugRender::default())
         .insert_resource(OrbitCamera::from_target(CameraTarget::default()))
-        .add_systems(Startup, (setup, setup_atmosphere));
+        .add_systems(
+            Startup,
+            (
+                setup,
+                setup_atmosphere,
+                log_startup_lighting.after(setup).after(setup_atmosphere),
+            ),
+        );
     #[cfg(feature = "egui")]
     {
         app.add_systems(Update, update_mainmenu_saves);
@@ -311,7 +320,7 @@ fn main() {
                 update_hud,
                 update_minimap,
                 sync_presentation_from_climate.after(apply_live_frames),
-                update_presentation_lighting,
+                update_presentation_lighting.after(update_lighting),
                 animate_water,
                 update_lighting,
             )
@@ -342,7 +351,7 @@ fn main() {
                 update_hud,
                 update_minimap,
                 sync_presentation_from_climate.after(apply_live_frames),
-                update_presentation_lighting,
+                update_presentation_lighting.after(update_lighting),
                 animate_water,
                 update_lighting,
             ),
@@ -493,7 +502,7 @@ fn follow_live_orbit_focus(
 fn update_presentation_lighting(
     time: Res<Time>,
     mut presentation: ResMut<ScenePresentation>,
-    mut lights: Query<&mut DirectionalLight>,
+    mut lights: Query<&mut DirectionalLight, Without<MoonLight>>,
     mut ambient: ResMut<GlobalAmbientLight>,
     mut clear: ResMut<ClearColor>,
 ) {
@@ -798,7 +807,25 @@ fn orbit_camera_input(
     #[cfg(feature = "egui")] settings: Option<Res<GameSettings>>,
     mut orbit: ResMut<OrbitCamera>,
     minimap: Query<&Interaction, With<MinimapPanel>>,
+    #[cfg(feature = "egui")] mut egui_contexts: Query<&mut bevy_egui::EguiContext>,
 ) {
+    #[cfg(feature = "egui")]
+    {
+        let mut wants_pointer = false;
+        let mut wants_keyboard = false;
+        for mut egui_ctx in egui_contexts.iter_mut() {
+            let ctx = egui_ctx.get_mut();
+            wants_pointer |= ctx.wants_pointer_input() || ctx.is_pointer_over_area();
+            wants_keyboard |= ctx.wants_keyboard_input();
+        }
+        if wants_pointer {
+            motion_events.clear();
+            scroll_events.clear();
+        }
+        if wants_keyboard {
+            return;
+        }
+    }
     let minimap_active = minimap
         .single()
         .map(|interaction| *interaction != Interaction::None)
@@ -857,13 +884,12 @@ fn orbit_camera_input(
             settings
                 .as_ref()
                 .and_then(|s| s.key_for(civ_bevy_ref::settings_ui::ACTION_CAMERA_ZOOM_IN))
-                .unwrap_or(KeyBinding::Key(KeyCode::Equal))
+                .unwrap_or(KeyBinding::Key(KeyCode::NumpadAdd))
                 .is_just_pressed(&keys, &mouse_buttons)
         }
         #[cfg(not(feature = "egui"))]
         {
-            keys.just_pressed(KeyCode::Equal)
-                || keys.just_pressed(KeyCode::NumpadAdd)
+            keys.just_pressed(KeyCode::NumpadAdd)
                 || keys.just_pressed(KeyCode::BracketLeft)
         }
     };

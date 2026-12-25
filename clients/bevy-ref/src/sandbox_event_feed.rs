@@ -106,12 +106,15 @@ impl Plugin for SandboxEventFeedPlugin {
             .add_systems(
                 Update,
                 (
-                    toggle_sandbox_feed,
+                    toggle_sandbox_feed.run_if(crate::menus::in_playing_state),
                     detect_emergence_events,
                     track_sandbox_feed_open_edge,
                 ),
             )
-            .add_systems(EguiPrimaryContextPass, draw_sandbox_event_feed);
+            .add_systems(
+                EguiPrimaryContextPass,
+                draw_sandbox_event_feed.run_if(in_state(crate::menus::AppState::Playing)),
+            );
     }
 }
 

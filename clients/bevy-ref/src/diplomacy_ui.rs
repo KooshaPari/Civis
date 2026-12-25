@@ -256,8 +256,14 @@ pub struct DiplomacyUiPlugin;
 impl Plugin for DiplomacyUiPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<DiplomacyState>()
-            .add_systems(Update, toggle_diplomacy_panel)
-            .add_systems(EguiPrimaryContextPass, draw_diplomacy_panel);
+            .add_systems(
+                Update,
+                toggle_diplomacy_panel.run_if(crate::menus::in_playing_state),
+            )
+            .add_systems(
+                EguiPrimaryContextPass,
+                draw_diplomacy_panel.run_if(in_state(crate::menus::AppState::Playing)),
+            );
     }
 }
 
@@ -274,7 +280,7 @@ fn toggle_diplomacy_panel(
     let toggle_binding = settings
         .as_ref()
         .and_then(|s| s.key_for(ACTION_TOGGLE_DIPLOMACY))
-        .unwrap_or(KeyBinding::Key(KeyCode::KeyG));
+        .unwrap_or(KeyBinding::Key(KeyCode::F6));
     if toggle_binding.is_just_pressed(&keys, &mouse_buttons) {
         state.open = !state.open;
     }

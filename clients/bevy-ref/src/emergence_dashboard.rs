@@ -47,8 +47,14 @@ pub struct EmergenceDashboardPlugin;
 impl Plugin for EmergenceDashboardPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<EmergenceDashboardState>()
-            .add_systems(Update, toggle_emergence_dashboard)
-            .add_systems(EguiPrimaryContextPass, draw_emergence_dashboard);
+            .add_systems(
+                Update,
+                toggle_emergence_dashboard.run_if(crate::menus::in_playing_state),
+            )
+            .add_systems(
+                EguiPrimaryContextPass,
+                draw_emergence_dashboard.run_if(in_state(crate::menus::AppState::Playing)),
+            );
     }
 }
 

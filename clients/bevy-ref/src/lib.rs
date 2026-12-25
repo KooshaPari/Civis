@@ -104,6 +104,7 @@ pub mod map2d;
 pub mod material_brush_ui;
 #[cfg(feature = "pbr-textures")]
 pub mod materials;
+pub mod pbr_materials;
 #[cfg(all(feature = "bevy", feature = "egui"))]
 pub mod menus;
 #[cfg(feature = "bevy")]
@@ -114,6 +115,8 @@ pub mod native_backend;
 pub mod native_renderer;
 #[cfg(feature = "bevy")]
 pub mod native_window_lifecycle;
+#[cfg(all(feature = "bevy", feature = "egui"))]
+pub mod new_world_ui;
 #[cfg(all(feature = "bevy", feature = "egui"))]
 pub mod notifications;
 #[cfg(all(feature = "bevy", feature = "voxel"))]
@@ -1094,11 +1097,18 @@ pub const PRESENTATION_DAY_CLEAR_RGB: [f32; 3] = [0.529, 0.718, 0.878];
 /// Night sky / clear colour (sRGB, matches web `0x0a1530`).
 pub const PRESENTATION_NIGHT_CLEAR_RGB: [f32; 3] = [0.039, 0.082, 0.188];
 
-/// Day ambient fill brightness (warm).
-pub const PRESENTATION_DAY_AMBIENT_BRIGHTNESS: f32 = 0.45;
+/// Bevy 0.18 `GlobalAmbientLight::default().brightness` (bevy_light 0.18.1).
+/// Presentation ambient is expressed on this scale. The earlier 0.14 to 0.45
+/// values were ~200x below the engine default and left shadowed geometry black.
+pub const BEVY_DEFAULT_AMBIENT_BRIGHTNESS: f32 = 80.0;
 
-/// Night ambient fill brightness (dim cool).
-pub const PRESENTATION_NIGHT_AMBIENT_BRIGHTNESS: f32 = 0.14;
+/// Day ambient fill brightness (warm), on the Bevy ambient scale.
+pub const PRESENTATION_DAY_AMBIENT_BRIGHTNESS: f32 = BEVY_DEFAULT_AMBIENT_BRIGHTNESS;
+
+/// Night ambient fill brightness (dim cool). Keeps the original 0.14 / 0.45
+/// night-to-day ratio on the Bevy ambient scale.
+pub const PRESENTATION_NIGHT_AMBIENT_BRIGHTNESS: f32 =
+    BEVY_DEFAULT_AMBIENT_BRIGHTNESS * (0.14 / 0.45);
 
 /// Day ambient colour (warm sRGB).
 pub const PRESENTATION_DAY_AMBIENT_RGB: [f32; 3] = [0.96, 0.93, 0.86];
@@ -1870,6 +1880,16 @@ mod tests {
         assert_eq!(mesh_lod_level(0.0), 0);
         assert_eq!(mesh_lod_level(48.0), 1);
         assert_eq!(mesh_lod_level(200.0), 3);
+    }
+
+    #[test]
+    fn presentation_ambient_is_on_bevy_ambient_scale() {
+        // Regression: ambient was 0.14..0.45, ~200x below Bevy 0.18's
+        // GlobalAmbientLight default (80.0), leaving the world black.
+        const { assert!(PRESENTATION_NIGHT_AMBIENT_BRIGHTNESS >= 1.0) };
+        const { assert!(PRESENTATION_DAY_AMBIENT_BRIGHTNESS >= BEVY_DEFAULT_AMBIENT_BRIGHTNESS - 1e-6) };
+        const { assert!(PRESENTATION_NIGHT_AMBIENT_BRIGHTNESS < PRESENTATION_DAY_AMBIENT_BRIGHTNESS) };
+        assert!(PRESENTATION_NIGHT_AMBIENT_BRIGHTNESS.is_finite());
     }
 
     #[test]

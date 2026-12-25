@@ -2,51 +2,50 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
 };
 
 use axum::{
+    Json, Router,
     body::Bytes,
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
         DefaultBodyLimit, Query, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{header, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
     routing::{get, post},
-    Json, Router,
 };
 use civ_agents::{Civilian as AgentCivilian, Needs, Tools, Wardrobe};
 use civ_engine::{
+    Building, BuildingType, Citizen, CivSaveBundle, DiplomacyKind, JobType, Simulation,
     decode_civreplay, encode_civreplay, grid_to_norm, job_type_for_civilian_id,
     scenario::{load_scenario, preset_scenario_path},
-    Building, BuildingType, Citizen, CivSaveBundle, DiplomacyKind, JobType, Simulation,
 };
 use civ_observability::{SimMetricSnapshot, SimMetrics};
 use civ_protocol_3d::{
-    encode_frame3d_binary, encode_frame3d_binary_from_json, AgentAppearanceFrame,
-    AgentAppearanceUpdate, BattleEvent3d, BirthEvent3d, BuildingDiffEntry, BuildingDiffFrame,
-    BuildingKind3d, BuildingProvenance, CivilianNeeds3d, CivilianStateEntry, CivilianStateFrame,
-    ClimateFrame, DeathEvent3d, EventFeedFrame, EventFeedMessage3d, FactionStateEntry,
-    FactionStateFrame, FactionTreasury3d, Frame3d, GenomeSummary3d, Government3d, TechEvent3d,
-    WorldXZ,
+    AgentAppearanceFrame, AgentAppearanceUpdate, BattleEvent3d, BirthEvent3d, BuildingDiffEntry,
+    BuildingDiffFrame, BuildingKind3d, BuildingProvenance, CivilianNeeds3d, CivilianStateEntry,
+    CivilianStateFrame, ClimateFrame, DeathEvent3d, EventFeedFrame, EventFeedMessage3d,
+    FactionStateEntry, FactionStateFrame, FactionTreasury3d, Frame3d, GenomeSummary3d,
+    Government3d, TechEvent3d, WorldXZ, encode_frame3d_binary, encode_frame3d_binary_from_json,
 };
 use civ_save_db::SaveDb;
 use futures::{SinkExt, StreamExt};
 use prometheus::{Encoder, IntCounter, IntGauge, Registry, TextEncoder};
 use tokio::{
     net::TcpListener,
-    sync::{mpsc, watch, Mutex},
-    time::{interval, Duration},
+    sync::{Mutex, mpsc, watch},
+    time::{Duration, interval},
 };
 
 use crate::{
     jsonrpc::{
+        DispatchContext, DispatchEffect, JsonRpcError, JsonRpcMethod, JsonRpcResponse,
         dispatch_request, encode_response, error_code, parse_error_response, parse_request,
-        parse_role_param, set_sim_command_tick, set_spawn_civilian_result, DispatchContext,
-        DispatchEffect, JsonRpcError, JsonRpcMethod, JsonRpcResponse,
+        parse_role_param, set_sim_command_tick, set_spawn_civilian_result,
     },
     saves::save_archive_path,
     session::{SessionSnapshot, SharedSession},
@@ -56,6 +55,33 @@ use crate::{
 
 /// Number of distinct `Frame3d` variants emitted per simulation tick (FR-CIV-BEVY-028 / item 53).
 pub const FRAME_BUNDLE_LEN: usize = 7;
+
+/// Voxel substrate dimensions for the `world_size` launch setting.
+/// Indices mirror `civ_voxel::terrain_gen::WorldSizePreset` (Small/Medium/Large/Huge).
+fn world_size_dims(world_size: usize) -> [usize; 3] {
+    match world_size {
+        0 => [96, 64, 96],
+        1 => [144, 80, 144],
+        2 => [192, 96, 192],
+        3 => [256, 112, 256],
+        _ => [144, 80, 144],
+    }
+}
+
+#[cfg(test)]
+mod launch_setting_tests {
+    use super::world_size_dims;
+
+    #[test]
+    fn world_size_indices_map_to_monotonic_dims_with_safe_fallback() {
+        let small = world_size_dims(0);
+        let medium = world_size_dims(1);
+        let large = world_size_dims(2);
+        let huge = world_size_dims(3);
+        assert!(small[0] < medium[0] && medium[0] < large[0] && large[0] < huge[0]);
+        assert_eq!(world_size_dims(99), medium);
+    }
+}
 
 /// Max `.civreplay` POST body for `/replay/import` (axum default is 2 MiB; warm sims exceed it).
 const REPLAY_IMPORT_BODY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
@@ -1851,30 +1877,41 @@ async fn apply_dispatch_effect(
         DispatchEffect::ResetSimulation { seed } => {
             replace_simulation_reply(state, Simulation::with_seed(seed), response).await;
         }
-        DispatchEffect::LoadScenario { preset, seed } => {
-            match load_scenario(preset_scenario_path(&preset)) {
-                Ok(scenario) => {
-                    replace_simulation_reply(
-                        state,
-                        scenario.into_playable_simulation(seed),
-                        response,
-                    )
-                    .await;
-                    tracing::info!(%preset, seed, "loaded scenario preset");
-                }
-                Err(err) => {
-                    tracing::error!(%preset, ?err, "sim.load_scenario failed");
-                    *response = JsonRpcResponse::failure(
-                        response.id.clone(),
-                        JsonRpcError {
-                            code: error_code::INTERNAL_ERROR,
-                            message: format!("failed to load preset {preset:?}: {err}"),
-                            data: None,
-                        },
-                    );
-                }
+        DispatchEffect::LoadScenario {
+            preset,
+            seed,
+            settings,
+        } => match load_scenario(preset_scenario_path(&preset)) {
+            Ok(scenario) => {
+                let dims = world_size_dims(settings.world_size);
+                replace_simulation_reply(
+                    state,
+                    scenario.into_playable_simulation_with_dims(seed, dims),
+                    response,
+                )
+                .await;
+                tracing::info!(
+                    %preset,
+                    seed,
+                    world_style = settings.world_style,
+                    world_size = settings.world_size,
+                    civ_count = settings.civ_count,
+                    starting_era = settings.starting_era,
+                    "loaded scenario preset"
+                );
             }
-        }
+            Err(err) => {
+                tracing::error!(%preset, ?err, "sim.load_scenario failed");
+                *response = JsonRpcResponse::failure(
+                    response.id.clone(),
+                    JsonRpcError {
+                        code: error_code::INTERNAL_ERROR,
+                        message: format!("failed to load preset {preset:?}: {err}"),
+                        data: None,
+                    },
+                );
+            }
+        },
         DispatchEffect::SetPolicy {
             scarcity_multiplier,
             base_consumption_joules,
@@ -1924,7 +1961,7 @@ async fn apply_dispatch_effect(
             entity_seq,
         } => {
             use crate::jsonrpc::SpawnEntityKind;
-            use civ_engine::{spawn, UnitType};
+            use civ_engine::{UnitType, spawn};
 
             let _publication = state.publication.lock().await;
             let mut sim = state.sim.lock().await;
@@ -1966,7 +2003,12 @@ async fn apply_dispatch_effect(
                         set_authoritative_batch_metadata(response, &building_update);
                         publish_authoritative_batch(state, building_update).await
                     }
-                    Err(error) => set_replay_io_error(response, format!("Building was created, but its live update failed: {error}. Check the world before retrying.")),
+                    Err(error) => set_replay_io_error(
+                        response,
+                        format!(
+                            "Building was created, but its live update failed: {error}. Check the world before retrying."
+                        ),
+                    ),
                 }
             }
         }
@@ -1992,7 +2034,9 @@ async fn apply_dispatch_effect(
                 }
                 Err(error) => set_replay_io_error(
                     response,
-                    format!("Voxel was edited, but its live update failed: {error}. Check the world before retrying."),
+                    format!(
+                        "Voxel was edited, but its live update failed: {error}. Check the world before retrying."
+                    ),
                 ),
             }
         }
@@ -2036,7 +2080,12 @@ async fn apply_dispatch_effect(
                         set_authoritative_batch_metadata(response, &batch);
                         publish_authoritative_batch(state, batch).await
                     }
-                    Err(error) => set_replay_io_error(response, format!("Terrain was edited, but its live update failed: {error}. Check the world before retrying.")),
+                    Err(error) => set_replay_io_error(
+                        response,
+                        format!(
+                            "Terrain was edited, but its live update failed: {error}. Check the world before retrying."
+                        ),
+                    ),
                 }
             }
         }
@@ -2185,7 +2234,7 @@ async fn apply_dispatch_effect(
             count,
             seed_civilian_id,
         } => {
-            use civ_engine::disasters::{trigger_disaster, DisasterKind};
+            use civ_engine::disasters::{DisasterKind, trigger_disaster};
             use civ_engine::godtools::{
                 ActorEffectRequest, DisasterRequest, GodToolRequest, LifeRequest, MaterialOp,
                 MaterialRequest, SpawnHerdRequest, SpawnOrganismRequest, SpawnVisual, TerraformOp,
@@ -2692,10 +2741,12 @@ mod tests {
             panic!("created buildings");
         };
         assert_eq!(after.buildings.len(), before.buildings.len() + 1);
-        assert!(before
-            .buildings
-            .iter()
-            .all(|old| after.buildings.iter().any(|new| old.id == new.id)));
+        assert!(
+            before
+                .buildings
+                .iter()
+                .all(|old| after.buildings.iter().any(|new| old.id == new.id))
+        );
         assert_eq!(older.tick, created.tick, "authoring must not advance time");
         assert_eq!(older.scene_generation, created.scene_generation);
         assert_eq!(state.scene_generation.load(Ordering::SeqCst), 0);
@@ -3543,10 +3594,11 @@ mod tests {
                 assert_eq!(response["result"]["authoritative"], true);
             }
             let expected = build_authoring_update(&state, &*sim.lock().await).unwrap();
-            assert!(expected
-                .frames
-                .iter()
-                .any(|frame| matches!(frame, Frame3d::EventFeed(feed) if !feed.events.is_empty())));
+            assert!(
+                expected.frames.iter().any(
+                    |frame| matches!(frame, Frame3d::EventFeed(feed) if !feed.events.is_empty())
+                )
+            );
             assert!(
                 matches!(&expected.frames[0], Frame3d::VoxelDelta(voxel) if !voxel.deltas.is_empty())
             );
@@ -3564,11 +3616,14 @@ mod tests {
             );
             let reset = delivery_test_message(&mut socket).await;
             assert_eq!(
-                serde_json::from_str::<serde_json::Value>(reset.to_text().unwrap()).unwrap()
-                    ["method"],
+                serde_json::from_str::<serde_json::Value>(reset.to_text().unwrap()).unwrap()["method"],
                 "scene.reset"
             );
-            assert_eq!(delivery_test_frames(&mut socket, FRAME_BUNDLE_LEN).await, expected.frames.as_ref(), "latest authoring must retain building, terrain, civilian and event state in either order");
+            assert_eq!(
+                delivery_test_frames(&mut socket, FRAME_BUNDLE_LEN).await,
+                expected.frames.as_ref(),
+                "latest authoring must retain building, terrain, civilian and event state in either order"
+            );
             assert!(
                 tokio::time::timeout(Duration::from_millis(100), socket.next())
                     .await
@@ -3577,10 +3632,12 @@ mod tests {
             );
 
             let response = handle_jsonrpc_text(r#"{"jsonrpc":"2.0","id":3,"method":"sim.spawn_entity","params":{"kind":"hangar","x":0.5,"y":0.5}}"#, &state, &mut role, test_subscription_filter(), "delivery-regression").await;
-            assert!(serde_json::from_str::<serde_json::Value>(&response)
-                .unwrap()
-                .get("error")
-                .is_none());
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&response)
+                    .unwrap()
+                    .get("error")
+                    .is_none()
+            );
             let repeated = build_authoring_update(&state, &*sim.lock().await).unwrap();
             let expected: Vec<_> = repeated
                 .frames
@@ -3631,10 +3688,12 @@ mod tests {
                 .unwrap();
         }
         let command = build_authoring_update(&state, &*sim.lock().await).unwrap();
-        assert!(command
-            .frames
-            .iter()
-            .any(|frame| matches!(frame, Frame3d::EventFeed(feed) if !feed.events.is_empty())));
+        assert!(
+            command
+                .frames
+                .iter()
+                .any(|frame| matches!(frame, Frame3d::EventFeed(feed) if !feed.events.is_empty()))
+        );
         client.publish_authoritative_tick(Arc::clone(&command));
         for index in 0..CONTROL_BURST_LIMIT {
             client

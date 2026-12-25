@@ -228,7 +228,7 @@ pub struct Vehicle {
 
 /// Shared, dual-authored infrastructure graph. Both the emergent traffic system
 /// and the freehand placement tools mutate this single structure.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TrafficGraph {
     /// Segments keyed by canonical undirected edge.
     pub segments: BTreeMap<EdgeKey, RoadSegment>,
@@ -236,6 +236,39 @@ pub struct TrafficGraph {
     pub vehicles: Vec<Vehicle>,
     /// Promotion thresholds for emergent growth.
     pub thresholds: PromotionThresholds,
+    /// Monotonic topology epoch bumped on any route-topology mutation.
+    ///
+    /// Route caches can compare a cached epoch against this value in O(1) to
+    /// know whether the graph changed. This is intentionally independent of
+    /// per-segment traffic magnitude; any mutation that may affect routing
+    /// increments it exactly once.
+    #[serde(default)]
+    pub topology_epoch: u64,
+    /// Edges dirtied since the last drain, in mutation order.
+    ///
+    /// Used by route-cache invalidation to narrow work when callers want more
+    /// detail than the coarse [`Self::topology_epoch`]. Push is O(1).
+    #[serde(default)]
+    pub dirty_edges: Vec<EdgeKey>,
+    /// When true, skip retaining per-edge dirty history on mutation.
+    ///
+    /// Epoch-only consumers need only [`Self::topology_epoch`] for O(1)
+    /// route-cache invalidation and should not pay the per-edge retention
+    /// cost. Detailed edge tracking is opt-in via this flag (off by default).
+    #[serde(default)]
+    pub epoch_only: bool,
+}
+
+/// Semantic graph equality: cache-invalidation bookkeeping (`topology_epoch`,
+/// `dirty_edges`, `epoch_only`) is deliberately excluded. Two graphs with the
+/// same segments, vehicles and thresholds are equal regardless of how traffic
+/// was batched or whether an edge-detail consumer drained its history.
+impl PartialEq for TrafficGraph {
+    fn eq(&self, other: &Self) -> bool {
+        self.segments == other.segments
+            && self.vehicles == other.vehicles
+            && self.thresholds == other.thresholds
+    }
 }
 
 impl TrafficGraph {
@@ -257,24 +290,28 @@ impl TrafficGraph {
         }
         let key = EdgeKey::new(from, to);
         let thresholds = self.thresholds;
-        let seg = self.segments.entry(key).or_insert(RoadSegment {
-            kind: RoadKind::None,
-            traffic: 0.0,
-            provenance: InfraProvenance::Emergent,
-        });
-        seg.traffic += weight;
-        // Emergent segments climb the ladder by accumulated traffic. User-placed
-        // segments never downgrade below what the player drew, but DO upgrade if
-        // heavy use would have grown an even higher rung.
-        if seg.provenance == InfraProvenance::Emergent {
-            seg.kind = thresholds.kind_for(seg.traffic);
-        } else {
-            let grown = thresholds.kind_for(seg.traffic);
-            if grown > seg.kind && grown != RoadKind::Bridge {
-                seg.kind = grown;
+        let kind = {
+            let seg = self.segments.entry(key).or_insert(RoadSegment {
+                kind: RoadKind::None,
+                traffic: 0.0,
+                provenance: InfraProvenance::Emergent,
+            });
+            seg.traffic += weight;
+            // Emergent segments climb the ladder by accumulated traffic. User-placed
+            // segments never downgrade below what the player drew, but DO upgrade if
+            // heavy use would have grown an even higher rung.
+            if seg.provenance == InfraProvenance::Emergent {
+                seg.kind = thresholds.kind_for(seg.traffic);
+            } else {
+                let grown = thresholds.kind_for(seg.traffic);
+                if grown > seg.kind && grown != RoadKind::Bridge {
+                    seg.kind = grown;
+                }
             }
-        }
-        seg.kind
+            seg.kind
+        };
+        self.note_topology_mutation(key);
+        kind
     }
 
     /// Freehand-place (or upgrade) a segment between two cells with an explicit
@@ -299,6 +336,7 @@ impl TrafficGraph {
                 traffic: 0.0,
                 provenance: InfraProvenance::UserPlaced,
             });
+        self.note_topology_mutation(key);
     }
 
     /// Place a connected polyline of segments (drag-to-draw). Consecutive points
@@ -361,6 +399,50 @@ impl TrafficGraph {
     /// so the renderer can draw the grown + placed network.
     pub fn iter_segments(&self) -> impl Iterator<Item = (EdgeKey, &RoadSegment)> {
         self.segments.iter().map(|(k, v)| (*k, v))
+    }
+
+    /// Current monotonic topology epoch.
+    ///
+    /// Route caches should treat any change in this value as invalidation.
+    #[must_use]
+    pub fn topology_epoch(&self) -> u64 {
+        self.topology_epoch
+    }
+
+    /// Enable or disable detailed dirty-edge retention.
+    ///
+    /// Epoch-only consumers can turn this off to avoid retaining an `EdgeKey`
+    /// per accepted traversal; the monotonic [`Self::topology_epoch`] still
+    /// advances on every mutation, preserving invalidation order semantics.
+    pub fn set_track_dirty_edges(&mut self, enabled: bool) {
+        self.epoch_only = !enabled;
+        if self.epoch_only {
+            self.dirty_edges.clear();
+        }
+    }
+
+    /// True when detailed dirty-edge retention is enabled.
+    #[must_use]
+    pub fn tracks_dirty_edges(&self) -> bool {
+        !self.epoch_only
+    }
+
+    /// Drain and return dirty edges accumulated since the last drain.
+    ///
+    /// This does not change [`Self::topology_epoch`]; callers that only need a
+    /// coarse invalidation can ignore the edge list and compare epochs. In
+    /// epoch-only mode the returned list is always empty.
+    pub fn drain_dirty_edges(&mut self) -> Vec<EdgeKey> {
+        std::mem::take(&mut self.dirty_edges)
+    }
+
+    fn note_topology_mutation(&mut self, edge: EdgeKey) {
+        self.topology_epoch = self.topology_epoch.saturating_add(1);
+        // O(1) invalidation signal for route caches. Epoch-only consumers skip
+        // per-edge retention; mutation order is still preserved by the epoch.
+        if !self.epoch_only {
+            self.dirty_edges.push(edge);
+        }
     }
 }
 
@@ -485,5 +567,96 @@ mod tests {
         assert!(
             (RoadKind::Bridge.speed_multiplier() - RoadKind::Road.speed_multiplier()).abs() < 1e-6
         );
+    }
+
+    /// Topology epoch bumps on mutating route-graph operations for O(1) cache checks.
+    #[test]
+    fn topology_epoch_bumps_on_mutations() {
+        let mut g = TrafficGraph::new();
+        assert_eq!(g.topology_epoch(), 0);
+        assert!(g.drain_dirty_edges().is_empty());
+
+        g.record_traffic(wc(0, 0), wc(1, 0), 1.0);
+        assert_eq!(g.topology_epoch(), 1);
+        let dirty = g.drain_dirty_edges();
+        assert_eq!(dirty, vec![EdgeKey::new(wc(0, 0), wc(1, 0))]);
+        assert!(g.drain_dirty_edges().is_empty(), "drain clears edge list");
+
+        g.place_segment(wc(2, 0), wc(3, 0), RoadKind::Road);
+        assert_eq!(g.topology_epoch(), 2);
+
+        // No-op inputs must not invalidate route caches.
+        g.record_traffic(wc(9, 9), wc(9, 9), 5.0);
+        g.record_traffic(wc(8, 8), wc(9, 8), 0.0);
+        g.place_segment(wc(7, 7), wc(7, 7), RoadKind::Trail);
+        assert_eq!(g.topology_epoch(), 2);
+    }
+
+    /// Dirty-edge tracking records repeated mutations in order (O(1) push).
+    #[test]
+    fn dirty_edges_track_mutation_order() {
+        let mut g = TrafficGraph::new();
+        let a = wc(0, 0);
+        let b = wc(1, 0);
+        let c = wc(2, 0);
+        g.place_path(&[a, b, c], RoadKind::Trail);
+
+        let dirty = g.drain_dirty_edges();
+        assert_eq!(dirty, vec![EdgeKey::new(a, b), EdgeKey::new(b, c)]);
+        assert_eq!(g.topology_epoch(), 2);
+        // Epoch remains the cache invalidation token after draining edge details.
+        assert_eq!(g.topology_epoch(), 2);
+    }
+
+    /// Epoch-only mode skips dirty-edge retention but still bumps the epoch in order.
+    #[test]
+    fn epoch_only_mode_skips_dirty_edge_retention() {
+        let mut g = TrafficGraph::new();
+        assert!(g.tracks_dirty_edges());
+        g.set_track_dirty_edges(false);
+        assert!(!g.tracks_dirty_edges());
+
+        let a = wc(0, 0);
+        let b = wc(1, 0);
+        let c = wc(2, 0);
+        g.record_traffic(a, b, 1.0);
+        g.place_segment(b, c, RoadKind::Trail);
+        assert_eq!(g.topology_epoch(), 2);
+        assert!(
+            g.drain_dirty_edges().is_empty(),
+            "epoch-only consumers retain no edge history"
+        );
+        assert_eq!(g.topology_epoch(), 2);
+
+        // Opting back in restores detailed tracking for subsequent mutations.
+        g.set_track_dirty_edges(true);
+        g.record_traffic(a, c, 1.0);
+        assert_eq!(g.topology_epoch(), 3);
+        assert_eq!(g.drain_dirty_edges(), vec![EdgeKey::new(a, c)]);
+    }
+
+    /// Graph equality ignores epoch/dirty-edge bookkeeping so batching traffic
+    /// differently or draining edge details does not make identical graphs unequal.
+    #[test]
+    fn graph_equality_ignores_invalidation_bookkeeping() {
+        let mut once = TrafficGraph::new();
+        once.record_traffic(wc(0, 0), wc(1, 0), 40.0);
+
+        let mut batched = TrafficGraph::new();
+        batched.record_traffic(wc(0, 0), wc(1, 0), 7.5);
+        batched.record_traffic(wc(0, 0), wc(1, 0), 7.5);
+        batched.record_traffic(wc(0, 0), wc(1, 0), 25.0);
+
+        assert_eq!(once.segments, batched.segments);
+        assert_ne!(once.topology_epoch, batched.topology_epoch);
+        assert_eq!(once, batched);
+
+        let drained = batched.drain_dirty_edges();
+        assert!(!drained.is_empty());
+        assert_eq!(once, batched);
+
+        // A genuinely different segment set is still unequal.
+        batched.place_segment(wc(2, 0), wc(3, 0), RoadKind::Road);
+        assert_ne!(once, batched);
     }
 }

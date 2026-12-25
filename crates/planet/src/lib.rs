@@ -84,6 +84,107 @@ pub fn is_daytime(climate: &Climate) -> bool {
     (0.25..=0.75).contains(&climate.day_phase)
 }
 
+/// A lightweight analytical CSG scar record.
+///
+/// Off-screen/orbital/planetary events can record impacts as O(1) analytical
+/// scars without hydrating voxel chunks. Renderers/meshing can subtract these
+/// procedurally when a chunk is eventually materialized.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AnalyticalScar {
+    /// World-space center of the scar (meters in planet-local coordinates).
+    pub center: [f32; 3],
+    /// Radius of influence (meters).
+    pub radius: f32,
+    /// Max depth at center (meters/material units, renderer-defined).
+    pub depth: f32,
+    /// Material associated with the scar (e.g. exposed substrate/ejecta).
+    pub material_id: u16,
+    /// Planet epoch when the scar was recorded.
+    pub planet_epoch: u64,
+}
+
+/// O(1) analytical scar log for off-screen planetary events.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlanetScarLog {
+    /// Monotonic planet mutation epoch.
+    pub planet_epoch: u64,
+    /// Analytical scars in application order.
+    pub scars: Vec<AnalyticalScar>,
+}
+
+impl PlanetScarLog {
+    /// Create an empty scar log.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Current planet epoch.
+    #[must_use]
+    pub fn planet_epoch(&self) -> u64 {
+        self.planet_epoch
+    }
+
+    /// Record an analytical scar without hydrating any 3D chunks.
+    ///
+    /// This is O(1) with respect to terrain/chunk storage (single Vec push +
+    /// epoch increment).
+    pub fn record_scar(
+        &mut self,
+        center: [f32; 3],
+        radius: f32,
+        depth: f32,
+        material_id: u16,
+    ) -> u64 {
+        let radius = if radius.is_finite() && radius > 0.0 {
+            radius
+        } else {
+            0.0
+        };
+        let depth = if depth.is_finite() && depth > 0.0 {
+            depth
+        } else {
+            0.0
+        };
+        // Validate world-space center components consistently with radius/depth:
+        // non-finite coordinates are meaningless to the renderer and must not
+        // enter the O(1) analytical log. There is no explicit world bound in
+        // this crate, so finite and within a defensive magnitude bound.
+        const MAX_CENTER_ABS: f32 = 1.0e9;
+        let center = center.map(|c| {
+            if c.is_finite() && c.abs() <= MAX_CENTER_ABS {
+                c
+            } else {
+                0.0
+            }
+        });
+        self.planet_epoch = self.planet_epoch.saturating_add(1);
+        self.scars.push(AnalyticalScar {
+            center,
+            radius,
+            depth,
+            material_id,
+            planet_epoch: self.planet_epoch,
+        });
+        self.planet_epoch
+    }
+
+    /// Return scars recorded after `cached_epoch`.
+    #[must_use]
+    pub fn scars_since(&self, cached_epoch: u64) -> &[AnalyticalScar] {
+        let idx = self
+            .scars
+            .partition_point(|scar| scar.planet_epoch <= cached_epoch);
+        &self.scars[idx..]
+    }
+
+    /// True when the cached planet epoch is stale.
+    #[must_use]
+    pub fn is_stale(&self, cached_epoch: u64) -> bool {
+        self.planet_epoch != cached_epoch
+    }
+}
+
 /// Earth-like defaults used by the 3D extension foundation.
 pub fn defaults_earthlike() -> (PlanetConfig, MoonConfig) {
     (
@@ -233,5 +334,57 @@ mod tests {
             assert!(climate.tide_offset <= moon.tidal_amplitude);
             assert!(climate.tide_offset >= -moon.tidal_amplitude);
         }
+    }
+
+    /// Analytical scars are O(1) log records and bump the planet epoch.
+    #[test]
+    fn analytical_scar_log_records_epoch_and_scars() {
+        let mut scars = PlanetScarLog::new();
+        assert_eq!(scars.planet_epoch(), 0);
+        assert!(!scars.is_stale(0));
+        assert!(scars.scars_since(0).is_empty());
+
+        let e1 = scars.record_scar([10.0, 20.0, 30.0], 50.0, 3.0, 7);
+        let e2 = scars.record_scar([-1.0, 2.0, -3.0], 12.5, 0.5, 9);
+
+        assert_eq!(e1, 1);
+        assert_eq!(e2, 2);
+        assert_eq!(scars.planet_epoch(), 2);
+        assert!(scars.is_stale(1));
+        assert!(!scars.is_stale(2));
+        assert_eq!(scars.scars.len(), 2);
+        assert_eq!(scars.scars[0].planet_epoch, 1);
+        assert_eq!(scars.scars[1].material_id, 9);
+        assert_eq!(scars.scars_since(0).len(), 2);
+        assert_eq!(scars.scars_since(1).len(), 1);
+        assert_eq!(scars.scars_since(2).len(), 0);
+    }
+
+    /// Invalid scar dimensions are clamped without panicking or hydrating chunks.
+    #[test]
+    fn analytical_scar_log_clamps_invalid_dimensions() {
+        let mut scars = PlanetScarLog::new();
+        scars.record_scar([0.0, 0.0, 0.0], f32::NAN, -1.0, 1);
+        let scar = scars.scars[0];
+        assert_eq!(scar.radius, 0.0);
+        assert_eq!(scar.depth, 0.0);
+        assert_eq!(scar.planet_epoch, 1);
+    }
+
+    /// Non-finite/out-of-bound scar centers are clamped consistently with dimensions.
+    #[test]
+    fn analytical_scar_log_clamps_invalid_center() {
+        let mut scars = PlanetScarLog::new();
+        scars.record_scar(
+            [f32::NAN, f32::INFINITY, 1.0e30],
+            50.0,
+            3.0,
+            1,
+        );
+        let scar = scars.scars[0];
+        assert_eq!(scar.center, [0.0, 0.0, 0.0]);
+        assert_eq!(scar.radius, 50.0);
+        assert_eq!(scar.depth, 3.0);
+        assert_eq!(scar.planet_epoch, 1);
     }
 }

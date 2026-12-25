@@ -71,7 +71,10 @@ pub use material_pbr::{
     TriplanarPbrBlend, TriplanarSplatPlan, SCHEMA_VERSION as PBR_MANIFEST_SCHEMA_VERSION,
 };
 
-pub use lod::{drain_dirty_chunks, mark_lod_dirty, mark_storage_dirty, ChunkDirty};
+pub use lod::{
+    drain_dirty_chunks, mark_lod_dirty, mark_storage_dirty, ChunkDirty, DirtyEpochHierarchy,
+    EpochSnapshot,
+};
 pub use residency::{
     validate_residency, ResidencyError, ResidencyLimits, DEFAULT_MAX_RESIDENT_AREA_SQ_MI,
     DEFAULT_MIN_ACTIVE_CA_CHUNK_SIZE,

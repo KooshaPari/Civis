@@ -59,6 +59,119 @@ pub struct ChunkDirty {
     pub is_active: bool,
 }
 
+/// 4-level dirty epoch hierarchy used for O(1) staleness checks.
+///
+/// Levels are intentionally coarse and monotonic:
+/// - L0: micro-brick / portal / fine voxel mutation epoch
+/// - L1: chunk mask / chunk-structure mutation epoch
+/// - L2: topology epoch (roads/traffic graph invalidation)
+/// - L3: planet epoch (analytical CSG scars / planetary mutations)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DirtyEpochHierarchy {
+    /// L0 micro-brick / portal epoch.
+    pub l0_micro_portal: u64,
+    /// L1 chunk-mask epoch.
+    pub l1_chunk_mask: u64,
+    /// L2 topology epoch.
+    pub l2_topology: u64,
+    /// L3 planet scar epoch.
+    pub l3_planet: u64,
+}
+
+/// Snapshot of epochs captured by a cache entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EpochSnapshot {
+    /// L0 micro-brick / portal epoch.
+    pub l0_micro_portal: u64,
+    /// L1 chunk-mask epoch.
+    pub l1_chunk_mask: u64,
+    /// L2 topology epoch.
+    pub l2_topology: u64,
+    /// L3 planet scar epoch.
+    pub l3_planet: u64,
+}
+
+impl DirtyEpochHierarchy {
+    /// Create a zeroed hierarchy.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            l0_micro_portal: 0,
+            l1_chunk_mask: 0,
+            l2_topology: 0,
+            l3_planet: 0,
+        }
+    }
+
+    /// Capture the current epoch snapshot.
+    #[must_use]
+    pub const fn snapshot(&self) -> EpochSnapshot {
+        EpochSnapshot {
+            l0_micro_portal: self.l0_micro_portal,
+            l1_chunk_mask: self.l1_chunk_mask,
+            l2_topology: self.l2_topology,
+            l3_planet: self.l3_planet,
+        }
+    }
+
+    /// Bump L0 (micro-brick/portal) epoch.
+    pub fn bump_l0_micro_portal(&mut self) -> u64 {
+        self.l0_micro_portal = self.l0_micro_portal.saturating_add(1);
+        self.l0_micro_portal
+    }
+
+    /// Bump L1 (chunk mask) epoch.
+    pub fn bump_l1_chunk_mask(&mut self) -> u64 {
+        self.l1_chunk_mask = self.l1_chunk_mask.saturating_add(1);
+        self.l1_chunk_mask
+    }
+
+    /// Bump L2 (topology) epoch.
+    pub fn bump_l2_topology(&mut self) -> u64 {
+        self.l2_topology = self.l2_topology.saturating_add(1);
+        self.l2_topology
+    }
+
+    /// Bump L3 (planet) epoch.
+    pub fn bump_l3_planet(&mut self) -> u64 {
+        self.l3_planet = self.l3_planet.saturating_add(1);
+        self.l3_planet
+    }
+
+    /// O(1) staleness check for an L0-cached artifact.
+    #[must_use]
+    pub const fn is_stale_l0(&self, cached_epoch: u64) -> bool {
+        self.l0_micro_portal != cached_epoch
+    }
+
+    /// O(1) staleness check for an L1-cached artifact.
+    #[must_use]
+    pub const fn is_stale_l1(&self, cached_epoch: u64) -> bool {
+        self.l1_chunk_mask != cached_epoch
+    }
+
+    /// O(1) staleness check for an L2-cached artifact.
+    #[must_use]
+    pub const fn is_stale_l2(&self, cached_epoch: u64) -> bool {
+        self.l2_topology != cached_epoch
+    }
+
+    /// O(1) staleness check for an L3-cached artifact.
+    #[must_use]
+    pub const fn is_stale_l3(&self, cached_epoch: u64) -> bool {
+        self.l3_planet != cached_epoch
+    }
+
+    /// O(1) staleness check against a full snapshot.
+    #[must_use]
+    pub const fn is_stale_snapshot(&self, cached: EpochSnapshot) -> bool {
+        self.l0_micro_portal != cached.l0_micro_portal
+            || self.l1_chunk_mask != cached.l1_chunk_mask
+            || self.l2_topology != cached.l2_topology
+            || self.l3_planet != cached.l3_planet
+    }
+}
+
 /// Drain all dirty-chunk records from `dirty`, returning them as a new
 /// `Vec` and leaving the input empty.
 #[must_use]
@@ -115,5 +228,31 @@ mod tests {
         .expect("visible chunk");
         assert_eq!(plan.chunk_id, ChunkId(7));
         assert_eq!(plan.lod, LodLevel(policy.max_level));
+    }
+
+    #[test]
+    fn dirty_epoch_hierarchy_checks_are_o1_and_monotonic() {
+        let mut epochs = DirtyEpochHierarchy::new();
+        let snap0 = epochs.snapshot();
+        assert!(!epochs.is_stale_snapshot(snap0));
+        assert!(!epochs.is_stale_l0(0));
+        assert!(!epochs.is_stale_l1(0));
+        assert!(!epochs.is_stale_l2(0));
+        assert!(!epochs.is_stale_l3(0));
+
+        assert_eq!(epochs.bump_l0_micro_portal(), 1);
+        assert!(epochs.is_stale_l0(0));
+        assert!(!epochs.is_stale_l1(0));
+        assert!(epochs.is_stale_snapshot(snap0));
+
+        let snap1 = epochs.snapshot();
+        assert_eq!(epochs.bump_l1_chunk_mask(), 1);
+        assert_eq!(epochs.bump_l2_topology(), 1);
+        assert_eq!(epochs.bump_l3_planet(), 1);
+        assert!(epochs.is_stale_l1(0));
+        assert!(epochs.is_stale_l2(0));
+        assert!(epochs.is_stale_l3(0));
+        assert!(epochs.is_stale_snapshot(snap1));
+        assert!(!epochs.is_stale_snapshot(epochs.snapshot()));
     }
 }

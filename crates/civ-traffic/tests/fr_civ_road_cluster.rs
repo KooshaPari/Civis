@@ -119,9 +119,14 @@ fn fr_civ_road_901_promotion_is_pure_in_accumulated_traffic() {
         lump.kind_between(a, b),
         "chunked and lump-sum use of the same total must reach the same rung"
     );
+    // Replay purity concerns semantic graph state (segments: kind + accumulated
+    // traffic + provenance). `topology_epoch` and `dirty_edges` are WBS-R3
+    // bookkeeping that deliberately records how many mutations occurred, so
+    // lump-sum and chunked delivery produce different replay history by design.
+    // Comparing only semantic state keeps the stated invariant correct.
     assert_eq!(
-        chunked, lump,
-        "the whole graph (kind + accumulated traffic + provenance) is a pure \
+        chunked.segments, lump.segments,
+        "semantic graph state (kind + accumulated traffic + provenance) is a pure \
          function of total use, so the same use is replay-identical"
     );
 

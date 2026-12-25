@@ -955,7 +955,7 @@ fn default_keybinds() -> Vec<Keybind> {
         Keybind::new(ACTION_TOGGLE_MAP, KeyBinding::Key(KeyCode::KeyM)),
         // Space = pause/resume; Esc still closes panels / toggles overlay via menus.
         Keybind::new(ACTION_PAUSE_SIM, KeyBinding::Key(KeyCode::Space)),
-        Keybind::new(ACTION_CYCLE_SIM_SPEED, KeyBinding::Key(KeyCode::Equal)),
+        Keybind::new(ACTION_CYCLE_SIM_SPEED, KeyBinding::Key(KeyCode::BracketLeft)),
         Keybind::new(ACTION_SPEED_1X, KeyBinding::Key(KeyCode::Digit1)),
         Keybind::new(ACTION_SPEED_2X, KeyBinding::Key(KeyCode::Digit2)),
         Keybind::new(ACTION_SPEED_5X, KeyBinding::Key(KeyCode::Digit3)),
@@ -2297,6 +2297,16 @@ mod tests {
         assert!((s.audio.master - 0.8).abs() < f32::EPSILON);
         assert!((s.gameplay.default_sim_speed - 1.0).abs() < f32::EPSILON);
         assert_eq!(s.world.world_size, 1);
+    }
+
+    #[test]
+    fn default_cycle_sim_speed_and_zoom_in_are_distinct_keys() {
+        let s = GameSettings::default();
+        let cycle = s.key_for(ACTION_CYCLE_SIM_SPEED);
+        let zoom = s.key_for(ACTION_CAMERA_ZOOM_IN);
+        assert_eq!(cycle, Some(KeyBinding::Key(KeyCode::BracketLeft)));
+        assert_eq!(zoom, Some(KeyBinding::Key(KeyCode::NumpadAdd)));
+        assert_ne!(cycle, zoom, "default actions must not share a key");
     }
 
     #[test]

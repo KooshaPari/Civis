@@ -45,4 +45,5 @@ pub mod gltf;
 pub mod hex_map;
 pub mod lod;
 pub mod state;
+pub mod tier1;
 pub mod timeline;

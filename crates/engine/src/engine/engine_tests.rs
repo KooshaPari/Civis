@@ -4505,7 +4505,10 @@ mod fr_civ_genetics_seed_001_coverage {
 
 #[cfg(test)]
 mod nfr_p_04_tests {
-    use crate::{Citizen, Fixed, Simulation};
+    use crate::{
+        engine::job_type_for_civilian_id, Citizen, Fixed, MilitaryUnit, Position, Simulation,
+        UnitType,
+    };
     use std::time::Instant;
 
     // NFR-P-04 — 10k-citizen tick p50 regression smoke (spec budget: < 30 ms).
@@ -4549,5 +4552,88 @@ mod nfr_p_04_tests {
             "p50 at 10k citizens was {p50_ms:.1} ms in debug; gross tick-loop \
              regression suspected (CI's criterion baseline enforces the 30 ms budget)"
         );
+    }
+
+    /// WBS-R1b — citizen attachment is idempotent: the first insertion sets the
+    /// exact `Citizen` fields and a second scan does not overwrite them.
+    #[test]
+    fn attach_citizen_to_agents_is_idempotent_and_preserves_fields() {
+        use civ_agents::{Alignment, Civilian as AgentCivilian, Position3d};
+        use civ_voxel::WorldCoord;
+
+        let mut world = hecs::World::new();
+        let entity = world.spawn((
+            AgentCivilian {
+                id: 7,
+                alignment: Alignment::Faction(1),
+                age: 33,
+            },
+            Position3d {
+                coord: WorldCoord { x: 0, y: 0, z: 0 },
+            },
+        ));
+        crate::engine::attach_citizen_to_agents(&mut world);
+        let first = *world.get::<&Citizen>(entity).expect("citizen attached");
+        assert_eq!(first.age, 33);
+        assert_eq!(first.health, Fixed::from_num(1));
+        assert_eq!(first.ideology, Fixed::ZERO);
+        assert_eq!(first.welfare, Fixed::from_num(7) / Fixed::from_num(10));
+        assert_eq!(first.job, Some(crate::engine::job_type_for_civilian_id(7)));
+
+        // Mutate the attached citizen, then rerun: an existing Citizen must
+        // survive untouched (no full-world clone-and-reinsert).
+        world.get::<&mut Citizen>(entity).expect("citizen").age = 99;
+        crate::engine::attach_citizen_to_agents(&mut world);
+        assert_eq!(world.get::<&Citizen>(entity).expect("citizen").age, 99);
+        assert_eq!(world.query::<&Citizen>().iter().count(), 1);
+    }
+
+    /// WBS-R1b — a quiet military tick does not rewrite the ECS component,
+    /// while a damaged unit is still written back. Determinism relies on
+    /// untouched components remaining in their original archetype slot.
+    #[test]
+    fn phase_military_skips_unchanged_writebacks_but_applies_damage() {
+        let mut sim = Simulation::with_seed(77);
+        sim.world = hecs::World::new();
+        sim.military_phase.movement.cadence_ticks = 0;
+        sim.military_phase.war.cadence_ticks = 2; // no engagement on tick 1
+        // Default strength_damage_fixed is 50_000; keep enough hp to
+        // survive the hit so the write-back of reduced hp is observable.
+        let hp = Fixed::from_num(100_000);
+        let unit = MilitaryUnit {
+            unit_type: UnitType::Soldier,
+            strength: hp,
+            hp,
+            max_hp: hp,
+            morale: Fixed::from_num(1),
+            position: Position { x: 0, y: 0 },
+            faction_id: 0,
+        };
+        let entity = sim.world.spawn((unit.clone(),));
+
+        // Before the write-back optimization every tick re-inserted the
+        // component. With a single healthy, full-morale unit and no combat,
+        // the ECS component stays byte-identical and in place.
+        sim.phase_military();
+        assert_eq!(*sim.world.get::<&MilitaryUnit>(entity).expect("unit"), unit);
+
+        // Force an engagement on tick 2 by adding an in-range opponent.
+        sim.state.tick = 2;
+        sim.military_phase.war.cadence_ticks = 1;
+        sim.military_phase.war.engage_range_grid = 1;
+        let opponent = MilitaryUnit {
+            faction_id: 1,
+            position: Position { x: 1, y: 0 },
+            ..unit.clone()
+        };
+        let _ = sim.world.spawn((opponent,));
+        sim.phase_military();
+        assert!(!sim.last_tick_engagements.is_empty());
+        let damaged = sim
+            .world
+            .query::<&MilitaryUnit>()
+            .iter()
+            .any(|(_, u)| u.hp < u.max_hp);
+        assert!(damaged, "in-range engagement must reduce a target's hp");
     }
 }

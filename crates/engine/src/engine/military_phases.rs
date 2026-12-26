@@ -113,7 +113,7 @@ impl Simulation {
 
         let phase_cfg = self.military_phase;
 
-        // PERF: snapshot every `MilitaryUnit` once. The previous code
+        // PERF (WBS-R1b): snapshot every `MilitaryUnit` once. The previous code
         // called `world.query::<&MilitaryUnit>().iter()` five times per
         // tick (morale / samples / movement-update / damage-update / dead),
         // and two of those were nested inside the engagement/movement
@@ -121,19 +121,30 @@ impl Simulation {
         // snapshot lets us do all mutation against `units` (Vec indexed
         // by the same position as `entities`) and write back in one
         // final pass. Movement/damage updates become O(1) via the
-        // already-computed index.
+        // already-computed index. Write-back only touches units whose data
+        // actually changed; surviving ECS archetype and iteration order stay
+        // unchanged because untouched components remain in place.
         let (mut entities, mut units): (Vec<Entity>, Vec<crate::engine::MilitaryUnit>) = self
             .world
             .query::<&crate::engine::MilitaryUnit>()
             .iter()
             .map(|(e, u)| (e, u.clone()))
             .unzip();
+        // PERF (WBS-R1b): only write back units whose snapshot actually
+        // changed. The previous code re-inserted a clone of every unit on
+        // every tick, even on quiet ticks with no morale change, movement
+        // or combat. ECS archetype move + component clone is avoided for
+        // the common no-op case. Written cells are indexed by the same
+        // position as `entities`/`units` until the dead-unit swap_remove
+        // pass, which applies the same permutation to all three vectors.
+        let mut changed = vec![false; units.len()];
 
         // 1. Morale recovery.
-        for unit in &mut units {
+        for (idx, unit) in units.iter_mut().enumerate() {
             if unit.morale < Fixed::from_num(1) {
                 unit.morale = (unit.morale + Fixed::from_num(1) / Fixed::from_num(100))
                     .min(Fixed::from_num(1));
+                changed[idx] = true;
             }
         }
 
@@ -164,8 +175,15 @@ impl Simulation {
                 sample.grid_y = grid_move.new_grid_y;
             }
             if let Some(unit) = units.get_mut(grid_move.unit_index) {
+                let coords_changed = unit.position.x != grid_move.new_grid_x
+                    || unit.position.y != grid_move.new_grid_y;
                 unit.position.x = grid_move.new_grid_x;
                 unit.position.y = grid_move.new_grid_y;
+                if coords_changed {
+                    if let Some(flag) = changed.get_mut(grid_move.unit_index) {
+                        *flag = true;
+                    }
+                }
             }
         }
 
@@ -181,8 +199,6 @@ impl Simulation {
         );
         self.operational
             .on_combat_engagements(self.state.tick, &engagements);
-        self.last_tick_engagements = engagements.clone();
-
         let hp_loss = Fixed::from_num(config.strength_damage_fixed);
         let scale = FIXED_SCALE as f32;
         for engagement in &engagements {
@@ -197,6 +213,9 @@ impl Simulation {
             if let Some(unit) = units.get_mut(engagement.target_index) {
                 unit.hp = (unit.hp - hp_loss).max(Fixed::from_num(0));
                 unit.strength = unit.hp;
+                if let Some(flag) = changed.get_mut(engagement.target_index) {
+                    *flag = true;
+                }
             }
             self.last_tick_combat_pulses.push(CombatDamagePulse {
                 x: (engagement.damage.center.x as f32 / scale).clamp(0.0, 1.0),
@@ -206,18 +225,25 @@ impl Simulation {
             });
             self.pending_damage.push(engagement.damage);
         }
+        // PERF (WBS-R1b): move the engagements into the diagnostics state
+        // instead of cloning the Vec after the replay/pulse/damage loop has
+        // finished reading it. Same bytes, one less large allocation.
+        self.last_tick_engagements = engagements;
 
-        // 5. Single write-back pass: despawn dead units and re-insert
-        // survivors. `swap_remove` keeps the snapshot and entity list
-        // aligned so the engagement indices from step 4 still line up.
+        // 5. Single write-back pass: despawn dead units and re-insert changed
+        // survivors. `swap_remove` keeps entity, unit and changed lists aligned
+        // so engagement indices from step 4 still line up.
         let mut i = 0;
         while i < entities.len() {
             if units[i].hp <= Fixed::from_num(0) {
                 let _ = self.world.despawn(entities[i]);
                 entities.swap_remove(i);
                 units.swap_remove(i);
+                changed.swap_remove(i);
             } else {
-                let _ = self.world.insert(entities[i], (units[i].clone(),));
+                if changed[i] {
+                    let _ = self.world.insert(entities[i], (units[i].clone(),));
+                }
                 i += 1;
             }
         }

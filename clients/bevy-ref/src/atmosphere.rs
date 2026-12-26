@@ -1,5 +1,5 @@
 use bevy::light::AtmosphereEnvironmentMapLight;
-use bevy::pbr::{Atmosphere, AtmosphereSettings, ScatteringMedium};
+use bevy::pbr::{Atmosphere, AtmosphereSettings, DistanceFog, FogFalloff, ScatteringMedium};
 use bevy::prelude::*;
 use std::f32::consts::{PI, TAU};
 
@@ -85,6 +85,7 @@ pub fn sun_transform_for_time(time_of_day: f32) -> Transform {
 /// Attaches Bevy 0.18's physical `Atmosphere` and real-time HDR cubemap IBL
 /// (`AtmosphereEnvironmentMapLight`) to every main `Camera3d` so all PBR
 /// surfaces receive dynamic sky/horizon reflections and skylight tinting.
+/// Also attaches distance fog so distant terrain/ocean blends into the horizon.
 pub fn attach_camera_atmosphere(
     mut commands: Commands,
     mut scattering_media: ResMut<Assets<ScatteringMedium>>,
@@ -106,8 +107,26 @@ pub fn attach_camera_atmosphere(
                 intensity: 1.0,
                 ..default()
             },
+            horizon_distance_fog(),
             CameraAtmosphereConfigured,
         ));
+    }
+}
+
+/// Distance fog tuned for a large city-builder horizon: distant mountains and the
+/// ocean plane fade into atmospheric haze instead of ending as a hard edge.
+#[must_use]
+pub fn horizon_distance_fog() -> DistanceFog {
+    let world = active_world_size();
+    // Start fading past the playable area and fully blend well beyond it so the
+    // 8x ocean horizon reads as infinite.
+    let start = (world * 0.55).max(180.0);
+    let end = (world * 3.2).max(900.0);
+    DistanceFog {
+        color: Color::srgba(0.62, 0.76, 0.90, 1.0),
+        directional_light_color: Color::srgba(1.0, 0.95, 0.85, 0.35),
+        directional_light_exponent: 24.0,
+        falloff: FogFalloff::Linear { start, end },
     }
 }
 
@@ -220,10 +239,15 @@ pub fn log_startup_lighting(
     cycle: Res<DayNightCycle>,
     sun: Query<&DirectionalLight, With<SunLight>>,
 ) {
-    let sun_lux = sun.single().map(|light| light.illuminance).unwrap_or(f32::NAN);
+    let sun_lux = sun
+        .single()
+        .map(|light| light.illuminance)
+        .unwrap_or(f32::NAN);
     info!(
         "civis lighting startup: ambient_brightness={} sun_illuminance={} time_of_day={}",
-        ambient.brightness, sun_lux, cycle.time_of_day()
+        ambient.brightness,
+        sun_lux,
+        cycle.time_of_day()
     );
 }
 
@@ -255,6 +279,7 @@ pub fn update_lighting(
         (With<MoonLight>, Without<SunLight>, Without<StarField>),
     >,
     mut star_query: Query<&mut Visibility, (With<StarField>, Without<MoonLight>)>,
+    mut fog_query: Query<&mut DistanceFog, With<Camera3d>>,
 ) {
     let t = cycle.time_of_day;
     let sun_dir = sun_direction_for_time(t);
@@ -279,6 +304,20 @@ pub fn update_lighting(
         dusk_weight,
     );
     clear_color.0 = blend_colors(sky, sky_day, daylight);
+
+    // Keep distance fog matched to the horizon/sky so far mountains and the
+    // ocean plane disappear into atmospheric haze instead of a hard void edge.
+    let fog_base = blend_colors(sky, sky_day, (daylight * 0.85).max(0.05));
+    let fog_srgba = fog_base.to_srgba();
+    for mut fog in &mut fog_query {
+        fog.color = Color::srgba(fog_srgba.red, fog_srgba.green, fog_srgba.blue, 1.0);
+        let sun_tint = if daylight > 0.15 {
+            0.28 * daylight
+        } else {
+            0.0
+        };
+        fog.directional_light_color = Color::srgba(1.0, 0.90, 0.75, sun_tint);
+    }
 
     if let Ok(mut sun_light) = sun_query.single_mut() {
         sun_light.color = if daylight > 0.55 {
@@ -309,8 +348,13 @@ pub fn update_lighting(
         };
         moon_light.color = Color::srgb(0.35, 0.45, 0.75).into();
         moon_light.illuminance = if is_night { 500.0 } else { 0.0 };
-        let moon_up = if moon_dir.y.abs() > 0.98 { Vec3::Z } else { Vec3::Y };
-        *moon_transform = Transform::from_translation(moon_dir * 500.0).looking_at(Vec3::ZERO, moon_up);
+        let moon_up = if moon_dir.y.abs() > 0.98 {
+            Vec3::Z
+        } else {
+            Vec3::Y
+        };
+        *moon_transform =
+            Transform::from_translation(moon_dir * 500.0).looking_at(Vec3::ZERO, moon_up);
     }
 
     if let Ok(mut stars_visibility) = star_query.single_mut() {

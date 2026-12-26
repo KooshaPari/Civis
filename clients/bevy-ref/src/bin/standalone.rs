@@ -3,7 +3,6 @@
 use bevy::pbr::MeshMaterial3d;
 use bevy::prelude::*;
 use bevy::render::view::NoIndirectDrawing;
-use civ_bevy_ref::menus::AppState;
 #[cfg(feature = "models")]
 use civ_bevy_ref::animation::ActorAnimationPlugin;
 #[cfg(feature = "models")]
@@ -12,6 +11,7 @@ use civ_bevy_ref::gltf_models::GltfModelsPlugin;
 use civ_bevy_ref::graphics_settings::GraphicsSettingsPlugin;
 #[cfg(feature = "gi")]
 use civ_bevy_ref::lighting_gi::SolariGiPlugin;
+use civ_bevy_ref::menus::AppState;
 #[cfg(feature = "voxel")]
 use civ_bevy_ref::ocean::OceanPlugin;
 #[cfg(feature = "egui")]
@@ -31,8 +31,8 @@ use civ_bevy_ref::{
     resolve_attach_mode_from_env,
     terrain::{
         active_water_level, active_world_size, bedrock_underside_mesh_for_size,
-        install_generated_field, terrain_edge_skirt_mesh, terrain_mesh, SandboxTerrain,
-        SandboxTerrainKind, refresh_sandbox_terrain_mesh, TerrainMeshDirty,
+        install_generated_field, refresh_sandbox_terrain_mesh, terrain_edge_skirt_mesh,
+        terrain_mesh, SandboxTerrain, SandboxTerrainKind, TerrainMeshDirty,
     },
     AttachMode,
 };
@@ -400,8 +400,13 @@ fn setup_camera(mut commands: Commands) {
         // mixed sandbox scene is first populated. Keep normal rendering and
         // preprocessing, but issue direct draws for the standalone camera.
         NoIndirectDrawing,
+        horizon_distance_fog_component(),
         Transform::from_xyz(0.0, 90.0, 150.0).looking_at(Vec3::new(0.0, 12.0, 0.0), Vec3::Y),
     ));
+}
+
+fn horizon_distance_fog_component() -> bevy::pbr::DistanceFog {
+    civ_bevy_ref::atmosphere::horizon_distance_fog()
 }
 
 fn rebuild_sandbox_world(
@@ -461,7 +466,8 @@ fn rebuild_sandbox_world(
     ));
 
     // Flat dark bedrock underside with glowing emissive lava veins.
-    let bedrock_mat = civ_bevy_ref::terrain::bedrock_underside_material(&mut images, &mut materials);
+    let bedrock_mat =
+        civ_bevy_ref::terrain::bedrock_underside_material(&mut images, &mut materials);
     commands.spawn((
         SandboxTerrain(SandboxTerrainKind::Bedrock),
         Mesh3d(meshes.add(bedrock_underside_mesh_for_size(world_size))),
@@ -469,7 +475,13 @@ fn rebuild_sandbox_world(
         Transform::IDENTITY,
     ));
 
-    spawn_sandbox_water(&mut commands, &mut meshes, &mut materials, world_size, water_level);
+    spawn_sandbox_water(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        world_size,
+        water_level,
+    );
     spawn_decorations_for_active_field(&mut commands, &mut meshes, &mut images, &mut materials);
 }
 
@@ -480,6 +492,7 @@ fn spawn_sandbox_water(
     world_size: f32,
     water_level: f32,
 ) {
+    // Inner playable-area water (matches terrain bounds).
     commands.spawn((
         SandboxTerrain(SandboxTerrainKind::Water),
         Mesh3d(meshes.add(Cuboid::new(world_size, 0.2, world_size))),
@@ -492,5 +505,22 @@ fn spawn_sandbox_water(
         // Exact bounds; slightly below sea level to avoid z-fighting or gaps.
         Transform::from_xyz(0.0, water_level - 0.12, 0.0),
         WaterSurface,
+    ));
+
+    // Infinite-feeling outer ocean horizon: extends far beyond the map so the
+    // world never reads as a floating square island cut off against void.
+    let horizon = (world_size * 8.0).max(world_size + 2000.0);
+    commands.spawn((
+        SandboxTerrain(SandboxTerrainKind::Water),
+        Mesh3d(meshes.add(Cuboid::new(horizon, 0.18, horizon))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgba(0.07, 0.24, 0.52, 0.92),
+            perceptual_roughness: 0.06,
+            reflectance: 0.7,
+            metallic: 0.0,
+            ..default()
+        })),
+        // Slightly lower than inner water to avoid z-fighting at the seam.
+        Transform::from_xyz(0.0, water_level - 0.22, 0.0),
     ));
 }

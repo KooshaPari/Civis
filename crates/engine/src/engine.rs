@@ -800,6 +800,12 @@ pub struct Simulation {
     /// bridge can read it without re-deriving from the world.
     last_settlement_ids: Vec<u64>,
     research_cache: ResearchCache,
+    /// Persistent O(1) index from `AgentCivilian.id` to `hecs::Entity` (PERF_OPT_SPEC_2).
+    agent_id_to_entity: std::collections::HashMap<u64, Entity>,
+    #[cfg(test)]
+    pub(crate) force_agent_entity_linear_scan: bool,
+    #[cfg(test)]
+    pub(crate) agent_entity_linear_scan_count: std::cell::Cell<u64>,
     /// Number of researched entries already translated into Tech audio triggers.
     ///
     /// `ResearchCache::researched` is append-only in normal operation. Keeping
@@ -1287,6 +1293,11 @@ impl Simulation {
             diplomacy_events: Vec::new(),
             next_civilian_id: 1_000_000,
             research_cache: ResearchCache::default(),
+            agent_id_to_entity: std::collections::HashMap::new(),
+            #[cfg(test)]
+            force_agent_entity_linear_scan: false,
+            #[cfg(test)]
+            agent_entity_linear_scan_count: std::cell::Cell::new(0),
             last_audio_researched_len: 0,
             era_progression: crate::era::EraProgressionState::default(),
             faction_relations: FactionRelations::default(),
@@ -1462,6 +1473,11 @@ impl Simulation {
             diplomacy_events: Vec::new(),
             next_civilian_id: 1_000_000,
             research_cache: ResearchCache::default(),
+            agent_id_to_entity: std::collections::HashMap::new(),
+            #[cfg(test)]
+            force_agent_entity_linear_scan: false,
+            #[cfg(test)]
+            agent_entity_linear_scan_count: std::cell::Cell::new(0),
             last_audio_researched_len: 0,
             era_progression: crate::era::EraProgressionState::default(),
             faction_relations: FactionRelations::default(),
@@ -2176,7 +2192,38 @@ impl Simulation {
 
     // FR-CIV-INSPECT-920
     /// Resolve a civilian agent id to its ECS entity.
+    /// Rebuild the persistent `AgentCivilian.id -> Entity` O(1) index (PERF_OPT_SPEC_2).
+    pub(crate) fn rebuild_agent_id_index(&mut self) {
+        self.agent_id_to_entity.clear();
+        for (entity, civilian) in self.world.query::<&AgentCivilian>().iter() {
+            // Linear scan returned the first matching entity. Keep that
+            // selection when ids collide so the O(1) path cannot change which
+            // agent an id resolves to.
+            self.agent_id_to_entity.entry(civilian.id).or_insert(entity);
+        }
+    }
+
     pub fn agent_entity(&self, agent_id: u64) -> Option<Entity> {
+        #[cfg(test)]
+        if self.force_agent_entity_linear_scan {
+            self.agent_entity_linear_scan_count
+                .set(self.agent_entity_linear_scan_count.get() + 1);
+            return self
+                .world
+                .query::<&AgentCivilian>()
+                .iter()
+                .find_map(|(entity, civilian)| (civilian.id == agent_id).then_some(entity));
+        }
+        if let Some(&entity) = self.agent_id_to_entity.get(&agent_id) {
+            if let Ok(civilian) = self.world.get::<&AgentCivilian>(entity) {
+                if civilian.id == agent_id {
+                    return Some(entity);
+                }
+            }
+        }
+        #[cfg(test)]
+        self.agent_entity_linear_scan_count
+            .set(self.agent_entity_linear_scan_count.get() + 1);
         self.world
             .query::<&AgentCivilian>()
             .iter()

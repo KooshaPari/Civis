@@ -338,6 +338,7 @@ impl Simulation {
         self.emergence.last_feed.clear();
         self.emergence.last_ai_decisions.clear();
         self.emergence.last_sentience.clear();
+        self.rebuild_agent_id_index();
 
         self.emergence_ensure_genomes();
         self.emergence_culture();
@@ -2612,5 +2613,89 @@ mod emergence_emergent_functions_tests {
         assert_eq!(currency_adoption(10.0, f32::NAN), 0.0);
         assert!((0.0..=1.0).contains(&currency_adoption(0.0, 0.0)));
         assert!((0.0..=1.0).contains(&currency_adoption(5_000.0, 0.9)));
+    }
+
+    #[test]
+    fn agent_id_index_matches_linear_scan_over_ticks() {
+        for seed in [12345_u64, 4242, 777] {
+            let mut indexed = Simulation::with_seed(seed);
+            let mut baseline = Simulation::with_seed(seed);
+            baseline.force_agent_entity_linear_scan = true;
+            for tick in 0..50 {
+                indexed.tick();
+                baseline.tick();
+                assert_eq!(
+                    indexed.state.tick, baseline.state.tick,
+                    "seed={seed} tick={tick}"
+                );
+                assert_eq!(
+                    indexed.state.population, baseline.state.population,
+                    "seed={seed} tick={tick}"
+                );
+                let idx_psyche: BTreeMap<u64, Psyche> = indexed
+                    .world
+                    .query::<(&Civilian, &Psyche)>()
+                    .iter()
+                    .map(|(_, (c, p))| (c.id, p.clone()))
+                    .collect();
+                let base_psyche: BTreeMap<u64, Psyche> = baseline
+                    .world
+                    .query::<(&Civilian, &Psyche)>()
+                    .iter()
+                    .map(|(_, (c, p))| (c.id, p.clone()))
+                    .collect();
+                assert_eq!(
+                    idx_psyche, base_psyche,
+                    "psyche mismatch seed={seed} tick={tick}"
+                );
+                assert_eq!(
+                    indexed.emergence.sentient_agents, baseline.emergence.sentient_agents,
+                    "sentient mismatch seed={seed} tick={tick}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn agent_entity_uses_index_not_linear_scan() {
+        let mut indexed = Simulation::with_seed(12345);
+        let mut baseline = Simulation::with_seed(12345);
+        baseline.force_agent_entity_linear_scan = true;
+        for _ in 0..20 {
+            indexed.tick();
+            baseline.tick();
+        }
+        assert!(
+            indexed.agent_entity_linear_scan_count.get() * 10
+                < baseline.agent_entity_linear_scan_count.get()
+        );
+        assert!(baseline.agent_entity_linear_scan_count.get() > 0);
+    }
+    #[test]
+    fn agent_id_index_preserves_first_spawn_on_duplicate_ids() {
+        // Two civilians sharing id=42 must resolve to the first-spawned entity.
+        // rebuild_agent_id_index must mirror the old linear scan first-match
+        // semantics: for duplicate ids, the first entity iterated wins.
+        let mut sim = Simulation::with_seed(4242);
+        let existing: Vec<_> = sim.world.query::<()>().iter().map(|(e, _)| e).collect();
+        for entity in existing {
+            let _ = sim.world.despawn(entity);
+        }
+        let first = sim.world.spawn((Civilian {
+            id: 42,
+            alignment: Alignment::None,
+            age: 30,
+        },));
+        let _second = sim.world.spawn((Civilian {
+            id: 42,
+            alignment: Alignment::None,
+            age: 31,
+        },));
+        sim.rebuild_agent_id_index();
+        assert_eq!(
+            sim.agent_entity(42),
+            Some(first),
+            "duplicate id must resolve to the first spawned entity"
+        );
     }
 }

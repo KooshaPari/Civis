@@ -138,7 +138,7 @@ impl Plugin for Map2dPlugin {
             )
             .add_systems(
                 EguiPrimaryContextPass,
-                (draw_map_view, draw_map_hint).run_if(crate::menus::in_game),
+                (draw_map_view, draw_map_hint).run_if(in_state(crate::menus::AppState::Playing)),
             );
     }
 }

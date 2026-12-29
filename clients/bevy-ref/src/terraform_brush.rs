@@ -37,8 +37,8 @@ use bevy::prelude::*;
 
 use crate::live_stream::ServerBridge;
 use crate::spawn_tools::{
-    select_action_binding, ActiveTool, CursorMarker, GameSettings, KeyBinding, PointerOverUi,
-    SpawnTool,
+    ActiveTool, CursorMarker, GameSettings, KeyBinding, PointerOverUi, SpawnTool,
+    select_action_binding,
 };
 
 /// Brush footprint shape on the XZ plane.
@@ -372,7 +372,7 @@ impl Plugin for TerraformBrushPlugin {
         #[cfg(feature = "egui")]
         app.add_systems(
             bevy_egui::EguiPrimaryContextPass,
-            draw_brush_panel.run_if(crate::menus::in_game),
+            draw_brush_panel.run_if(in_state(crate::menus::AppState::Playing)),
         );
     }
 }
@@ -551,8 +551,10 @@ fn emit_terraform_edits(
         return;
     }
 
-    // Egui owns the pointer first: never stamp through a HUD panel/slider.
-    if over_ui.0 {
+    // Egui owns the pointer first; camera orbit owns Alt+LMB second.
+    if over_ui.0 || crate::camera::camera_gesture_owned() {
+        stroke.active = false;
+        stroke.anchor_height = None;
         return;
     }
 
@@ -831,7 +833,7 @@ mod tests {
     #[test]
     fn raise_adds_solid_lower_carves_air() {
         use civ_voxel::fluid_ca::CaGrid;
-        use civ_voxel::material::{MaterialRegistry, AIR};
+        use civ_voxel::material::{AIR, MaterialRegistry};
         let solid = MaterialRegistry::standard().by_name("Stone").unwrap().id;
         // Flat ground: bottom 8 cells solid, rest air.
         let mut grid = CaGrid::new([8, 32, 8]);

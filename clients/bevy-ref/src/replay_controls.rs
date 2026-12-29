@@ -28,7 +28,10 @@ pub struct ReplayControlsPlugin;
 
 impl Plugin for ReplayControlsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(EguiPrimaryContextPass, draw_replay_controls);
+        app.add_systems(
+            EguiPrimaryContextPass,
+            draw_replay_controls.run_if(in_state(crate::menus::AppState::Playing)),
+        );
     }
 }
 

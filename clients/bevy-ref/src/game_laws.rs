@@ -132,8 +132,10 @@ impl GameLawsPanel {
 
 impl Plugin for GameLawsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<GameLawsOpen>()
-            .add_systems(EguiPrimaryContextPass, draw_game_laws_panel);
+        app.init_resource::<GameLawsOpen>().add_systems(
+            EguiPrimaryContextPass,
+            draw_game_laws_panel.run_if(in_state(crate::menus::AppState::Playing)),
+        );
     }
 }
 
@@ -145,7 +147,7 @@ fn draw_game_laws_panel(mut contexts: EguiContexts, mut open: ResMut<GameLawsOpe
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
     };
-    ui_theme::apply_theme(ctx);
+    ui_theme::ensure_theme_applied(ctx);
 
     let mut is_open = true;
     egui::Window::new("Game Laws")

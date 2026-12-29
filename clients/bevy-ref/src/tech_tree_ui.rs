@@ -173,8 +173,14 @@ impl Plugin for TechTreeUiPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<TechTreeState>()
             .init_resource::<TechTreeOpen>()
-            .add_systems(Update, toggle_tech_tree)
-            .add_systems(EguiPrimaryContextPass, draw_tech_tree);
+            .add_systems(
+                Update,
+                toggle_tech_tree.run_if(crate::menus::in_playing_state),
+            )
+            .add_systems(
+                EguiPrimaryContextPass,
+                draw_tech_tree.run_if(crate::menus::in_playing_state),
+            );
     }
 }
 
@@ -192,7 +198,7 @@ pub fn toggle_tech_tree(
     let toggle_binding = settings
         .as_ref()
         .and_then(|s| s.key_for(ACTION_TOGGLE_TECH_TREE))
-        .unwrap_or(KeyBinding::Key(KeyCode::KeyT));
+        .unwrap_or(KeyBinding::Key(KeyCode::F5));
     if toggle_binding.is_just_pressed(&keys, &mouse_buttons) {
         open.0 = !open.0;
     }

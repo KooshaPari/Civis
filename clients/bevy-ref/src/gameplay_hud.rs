@@ -65,7 +65,7 @@ impl Plugin for GameplayHudPlugin {
             .add_systems(Update, (toggle_gameplay_hud, track_outcome_visible_since))
             .add_systems(
                 EguiPrimaryContextPass,
-                draw_gameplay_hud.run_if(crate::menus::in_playing),
+                draw_gameplay_hud.run_if(in_state(crate::menus::AppState::Playing)),
             );
     }
 }

@@ -53,6 +53,7 @@ pub mod residency;
 pub mod scale_budget;
 pub mod scale_stream;
 pub mod stream;
+pub mod terrain_gen;
 pub mod window;
 pub mod worldgen;
 
@@ -83,6 +84,14 @@ pub use scale_stream::*;
 pub use stream::{
     ChunkStorePort, FsChunkStore, StreamConfig, StreamStats, StreamingWorld, WorldGen, CHUNK_EDGE,
     CHUNK_EDGE_I32,
+};
+pub use terrain_gen::{
+    biome_rgb, compute_settings_tail, decode_base36, encode_base36, fbm2, generate_world_field,
+    render_preview_rgba, ridged_fbm2, sample_style_elevation_norm, ClimatePreset, CompositeSeed,
+    GeneratedTerrainField, OsmHeightmapSource, ParsedCompositeSeed, ProceduralTerrainSource,
+    StartingEra, TerrainSource, TerrainSummary, WorldEngineStyle, WorldGenSpec, WorldSizePreset,
+    BIOME_BEACH, BIOME_DEEP_OCEAN, BIOME_DESERT, BIOME_FOREST, BIOME_GRASSLAND, BIOME_RIVER,
+    BIOME_ROCK, BIOME_SAVANNA, BIOME_SHALLOW_OCEAN, BIOME_SNOW, BIOME_TAIGA, BIOME_TUNDRA,
 };
 pub use window::io::{IoContract, MaterializedSnapshot, IO_CONTRACT_VERSION};
 pub use window::plan::{

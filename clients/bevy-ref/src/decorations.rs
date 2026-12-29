@@ -1,60 +1,482 @@
+//! Procedural multi-part foliage, weathered boulders, and wind-sway animation.
+//!
+//! Replaces single-primitive placeholders with richer silhouettes:
+//! - **Broadleaf / Oak**: tapered trunk + 3–4 angled primary limbs + 6–9
+//!   asymmetric, jittered foliage lobes with per-vertex ambient occlusion
+//!   (darker inner crown, brighter sunlit tips) and multi-tone leaf variation.
+//! - **Conifer / Pine**: tapered bark trunk + 4–5 staggered, slightly tilted
+//!   jagged bough tiers with drooping tips and per-tier scale/hue variation.
+//! - **Weathered Boulders & Bushes**: faceted displaced rock meshes with
+//!   moss/snow top-face tinting.
+
+use bevy::asset::RenderAssetUsages;
+use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::pbr::MeshMaterial3d;
 use bevy::prelude::*;
+use std::f32::consts::TAU;
 
-use crate::terrain::terrain_height;
+use crate::pbr_materials::{procedural_pom_material, ProceduralSurfaceKind};
+use crate::terrain::{hash, terrain_height, HEIGHT_SCALE, WATER_LEVEL};
+
+/// Gentle wind sway animation parameters for tree crowns and bushes.
+#[derive(Component, Clone, Copy)]
+pub struct WindSway {
+    pub base_rotation: Quat,
+    pub phase: f32,
+    pub amplitude: f32,
+    pub speed: f32,
+}
+
+/// Animate foliage sway gently in the breeze.
+pub fn animate_foliage_wind(time: Res<Time>, mut query: Query<(&WindSway, &mut Transform)>) {
+    let t = time.elapsed_secs();
+    for (sway, mut transform) in &mut query {
+        let rx = (t * sway.speed + sway.phase).sin() * sway.amplitude;
+        let rz = (t * sway.speed * 0.77 + sway.phase * 1.3).cos() * sway.amplitude * 0.7;
+        transform.rotation = sway.base_rotation * Quat::from_euler(EulerRot::XYZ, rx, 0.0, rz);
+    }
+}
+
+/// Build a tapered cylinder (trunk or branch) from `y = 0` to `y = height`.
+fn build_tapered_trunk(
+    bottom_r: f32,
+    top_r: f32,
+    height: f32,
+    segments: usize,
+    rings: usize,
+    seed: f32,
+) -> Mesh {
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    let mut indices = Vec::new();
+
+    for r in 0..=rings {
+        let v = r as f32 / rings as f32;
+        let y = v * height;
+        let base_rad = bottom_r + (top_r - bottom_r) * v;
+        let flare = if r == 0 { 1.25 } else { 1.0 };
+        let lean_x = (v * 1.4 + seed).sin() * 0.14 * v;
+        let lean_z = (v * 1.1 + seed * 1.7).cos() * 0.14 * v;
+
+        for s in 0..=segments {
+            let u = s as f32 / segments as f32;
+            let theta = u * TAU;
+            let wobble = 1.0 + (hash(s as f32 + seed, r as f32 * 2.1) - 0.5) * 0.12;
+            let rad = base_rad * flare * wobble;
+            let cx = theta.cos();
+            let sz = theta.sin();
+            positions.push([lean_x + cx * rad, y, lean_z + sz * rad]);
+            normals.push([cx, 0.15, sz]);
+            uvs.push([u * 2.0, v * height * 0.5]);
+        }
+    }
+
+    let stride = (segments + 1) as u32;
+    for r in 0..rings as u32 {
+        for s in 0..segments as u32 {
+            let i0 = r * stride + s;
+            let i1 = i0 + 1;
+            let i2 = i0 + stride;
+            let i3 = i2 + 1;
+            indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
+        }
+    }
+
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_indices(Indices::U32(indices));
+    let _ = mesh.generate_tangents();
+    mesh
+}
+
+/// Build a deformed, jittered foliage lobe with per-vertex ambient occlusion
+/// (darker inner/bottom crown, brighter sunlit upper tips).
+fn build_foliage_lobe(radius: f32, seed: f32, base_rgb: [f32; 3]) -> Mesh {
+    let lat_steps = 7usize;
+    let lon_steps = 10usize;
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut colors = Vec::new();
+    let mut uvs = Vec::new();
+    let mut indices = Vec::new();
+
+    for lat in 0..=lat_steps {
+        let v = lat as f32 / lat_steps as f32;
+        let phi = v * std::f32::consts::PI;
+        let sin_p = phi.sin();
+        let cos_p = phi.cos();
+        for lon in 0..=lon_steps {
+            let u = lon as f32 / lon_steps as f32;
+            let theta = u * TAU;
+            let nx = sin_p * theta.cos();
+            let ny = cos_p;
+            let nz = sin_p * theta.sin();
+
+            let n1 = hash(nx * 5.3 + seed, nz * 5.7 + ny * 3.1);
+            let jitter = 0.78 + n1 * 0.42;
+            let r = radius * jitter;
+            positions.push([nx * r, ny * r * 0.82, nz * r]);
+            normals.push(Vec3::new(nx, ny, nz).normalize().to_array());
+            uvs.push([u, v]);
+
+            // Per-vertex AO: darker underside & inner recesses, sunlit tips.
+            let ao = (0.48 + (ny * 0.5 + 0.5) * 0.45 + (jitter - 0.78) * 0.40).clamp(0.35, 1.15);
+            colors.push([
+                (base_rgb[0] * ao).clamp(0.0, 1.0),
+                (base_rgb[1] * ao).clamp(0.0, 1.0),
+                (base_rgb[2] * ao).clamp(0.0, 1.0),
+                1.0,
+            ]);
+        }
+    }
+
+    let stride = (lon_steps + 1) as u32;
+    for lat in 0..lat_steps as u32 {
+        for lon in 0..lon_steps as u32 {
+            let i0 = lat * stride + lon;
+            let i1 = i0 + 1;
+            let i2 = i0 + stride;
+            let i3 = i2 + 1;
+            indices.extend_from_slice(&[i0, i1, i2, i1, i3, i2]);
+        }
+    }
+
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
+
+/// Build a jagged, drooping conifer bough tier with per-vertex AO.
+fn build_conifer_tier(radius: f32, height: f32, seed: f32, base_rgb: [f32; 3]) -> Mesh {
+    let spokes = 11usize;
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut colors = Vec::new();
+    let mut uvs = Vec::new();
+    let mut indices = Vec::new();
+
+    // Apex vertex
+    positions.push([0.0, height, 0.0]);
+    normals.push([0.0, 1.0, 0.0]);
+    colors.push([
+        (base_rgb[0] * 1.18).min(1.0),
+        (base_rgb[1] * 1.18).min(1.0),
+        (base_rgb[2] * 1.15).min(1.0),
+        1.0,
+    ]);
+    uvs.push([0.5, 0.0]);
+
+    // Mid ring + jagged drooping outer skirt
+    for i in 0..=spokes {
+        let u = i as f32 / spokes as f32;
+        let theta = u * TAU;
+        let jag = if i % 2 == 0 { 1.08 } else { 0.78 }
+            + (hash(i as f32 + seed, seed * 1.9) - 0.5) * 0.16;
+        let r = radius * jag;
+        let droop = -height * (0.14 + (jag - 0.78).max(0.0) * 0.25);
+        let cx = theta.cos();
+        let sz = theta.sin();
+        positions.push([cx * r, droop, sz * r]);
+        normals.push(Vec3::new(cx, 0.45, sz).normalize().to_array());
+        let ao = 0.55 + (jag - 0.70) * 0.55;
+        colors.push([
+            (base_rgb[0] * ao).clamp(0.0, 1.0),
+            (base_rgb[1] * ao).clamp(0.0, 1.0),
+            (base_rgb[2] * ao).clamp(0.0, 1.0),
+            1.0,
+        ]);
+        uvs.push([u, 1.0]);
+    }
+
+    for i in 0..spokes as u32 {
+        indices.extend_from_slice(&[0, i + 2, i + 1]);
+    }
+
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
+
+/// Build a faceted, displaced weathered boulder with moss/snow top-face tinting.
+fn build_weathered_boulder(radius: f32, seed: f32, snowy: bool) -> Mesh {
+    let lat_steps = 5usize;
+    let lon_steps = 8usize;
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut colors = Vec::new();
+    let mut uvs = Vec::new();
+    let mut indices = Vec::new();
+
+    for lat in 0..=lat_steps {
+        let v = lat as f32 / lat_steps as f32;
+        let phi = v * std::f32::consts::PI;
+        let sin_p = phi.sin();
+        let cos_p = phi.cos();
+        for lon in 0..=lon_steps {
+            let u = lon as f32 / lon_steps as f32;
+            let theta = u * TAU;
+            let nx = sin_p * theta.cos();
+            let ny = cos_p;
+            let nz = sin_p * theta.sin();
+
+            let n = hash((nx * 4.0 + seed).floor(), (nz * 4.0 + ny * 3.0).floor());
+            let disp = 0.72 + n * 0.48;
+            let squash_y = if ny < 0.0 { 0.55 } else { 0.85 };
+            positions.push([nx * radius * disp, ny * radius * disp * squash_y, nz * radius * disp]);
+            normals.push(Vec3::new(nx, ny, nz).normalize().to_array());
+            uvs.push([u * 2.0, v * 2.0]);
+
+            // Top-face moss or alpine snow tinting
+            let top_blend = ((ny - 0.35) / 0.55).clamp(0.0, 1.0);
+            let base = [0.62, 0.61, 0.60];
+            let cap = if snowy {
+                [0.95, 0.97, 1.0]
+            } else {
+                [0.30, 0.48, 0.24]
+            };
+            let c = [
+                base[0] + (cap[0] - base[0]) * top_blend,
+                base[1] + (cap[1] - base[1]) * top_blend,
+                base[2] + (cap[2] - base[2]) * top_blend,
+                1.0,
+            ];
+            colors.push(c);
+        }
+    }
+
+    let stride = (lon_steps + 1) as u32;
+    for lat in 0..lat_steps as u32 {
+        for lon in 0..lon_steps as u32 {
+            let i0 = lat * stride + lon;
+            let i1 = i0 + 1;
+            let i2 = i0 + stride;
+            let i3 = i2 + 1;
+            indices.extend_from_slice(&[i0, i1, i2, i1, i3, i2]);
+        }
+    }
+
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_indices(Indices::U32(indices));
+    let _ = mesh.generate_tangents();
+    mesh
+}
 
 pub fn spawn_decorations(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    let tree_trunk = meshes.add(Mesh::from(bevy::math::primitives::Cylinder::new(0.35, 3.2)));
-    let tree_foliage = meshes.add(Mesh::from(bevy::math::primitives::Sphere { radius: 1.6 }));
-    let rock = meshes.add(Mesh::from(bevy::math::primitives::Cuboid::new(
-        2.0, 1.3, 1.8,
-    )));
-
-    let tree_trunk_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.35, 0.22, 0.12),
-        perceptual_roughness: 1.0,
-        ..default()
-    });
-    let tree_foliage_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.12, 0.34, 0.12),
-        perceptual_roughness: 1.0,
-        ..default()
-    });
-    let rock_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.50, 0.50, 0.52),
-        perceptual_roughness: 1.0,
+    let bark_mat = procedural_pom_material(&mut images, &mut materials, ProceduralSurfaceKind::Bark);
+    let rock_mat = procedural_pom_material(&mut images, &mut materials, ProceduralSurfaceKind::Rock);
+    let foliage_mat = materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        perceptual_roughness: 0.84,
+        metallic: 0.0,
+        reflectance: 0.28,
         ..default()
     });
 
-    for x in (24..232).step_by(28) {
-        for z in (24..232).step_by(28) {
-            let world_x = x as f32 - 128.0;
-            let world_z = z as f32 - 128.0;
-            let height = terrain_height(x as f32, z as f32);
-            let noise = crate::terrain::hash(x as f32 * 0.31, z as f32 * 0.17);
-            if height > 10.0 && noise > 0.58 {
+    // Pre-build a small pool of varied procedural meshes for instanced reuse.
+    let oak_trunk = meshes.add(build_tapered_trunk(0.42, 0.18, 3.6, 8, 4, 1.3));
+    let oak_limb = meshes.add(build_tapered_trunk(0.16, 0.07, 1.9, 6, 2, 4.7));
+    let oak_lobes = [
+        meshes.add(build_foliage_lobe(1.45, 1.1, [0.18, 0.42, 0.14])),
+        meshes.add(build_foliage_lobe(1.25, 3.7, [0.24, 0.48, 0.16])),
+        meshes.add(build_foliage_lobe(1.15, 7.3, [0.15, 0.36, 0.13])),
+    ];
+
+    let pine_trunk = meshes.add(build_tapered_trunk(0.32, 0.08, 5.2, 7, 4, 2.9));
+    let pine_tiers = [
+        meshes.add(build_conifer_tier(2.1, 1.9, 1.0, [0.10, 0.28, 0.14])),
+        meshes.add(build_conifer_tier(1.75, 1.7, 2.3, [0.12, 0.32, 0.15])),
+        meshes.add(build_conifer_tier(1.40, 1.5, 3.7, [0.14, 0.35, 0.16])),
+        meshes.add(build_conifer_tier(1.05, 1.3, 5.1, [0.16, 0.38, 0.18])),
+        meshes.add(build_conifer_tier(0.68, 1.1, 6.7, [0.18, 0.42, 0.20])),
+    ];
+
+    let mossy_boulder = meshes.add(build_weathered_boulder(1.5, 2.1, false));
+    let snowy_boulder = meshes.add(build_weathered_boulder(1.6, 5.3, true));
+    let bush_mesh = meshes.add(build_foliage_lobe(0.85, 9.1, [0.20, 0.44, 0.15]));
+
+    for x in (20..236).step_by(20) {
+        for z in (20..236).step_by(20) {
+            let jitter_x = (hash(x as f32 * 0.71, z as f32 * 0.33) - 0.5) * 10.0;
+            let jitter_z = (hash(x as f32 * 0.29, z as f32 * 0.83) - 0.5) * 10.0;
+            let sx = (x as f32 + jitter_x).clamp(8.0, 248.0);
+            let sz = (z as f32 + jitter_z).clamp(8.0, 248.0);
+            let world_x = sx - 128.0;
+            let world_z = sz - 128.0;
+            let height = terrain_height(sx, sz);
+            if height <= WATER_LEVEL + 1.2 {
+                continue;
+            }
+
+            let noise = hash(sx * 0.31, sz * 0.17);
+            let yaw = hash(sx * 0.53, sz * 0.41) * TAU;
+            let scale = 0.85 + hash(sx * 0.19, sz * 0.67) * 0.55;
+            let elev_norm = height / HEIGHT_SCALE;
+
+            if noise > 0.52 && elev_norm < 0.72 {
+                // Conifer at higher elevations, Broadleaf Oak in temperate lowlands
+                let is_conifer = elev_norm > 0.52 || hash(sx * 0.89, sz * 0.13) > 0.62;
+                let root_rot = Quat::from_rotation_y(yaw);
+
+                if is_conifer {
+                    commands
+                        .spawn((
+                            Transform::from_xyz(world_x, height - 0.15, world_z)
+                                .with_rotation(root_rot)
+                                .with_scale(Vec3::splat(scale)),
+                            Visibility::default(),
+                        ))
+                        .with_children(|parent| {
+                            parent.spawn((
+                                Mesh3d(pine_trunk.clone()),
+                                MeshMaterial3d(bark_mat.clone()),
+                                Transform::IDENTITY,
+                            ));
+                            let tier_y = [1.5, 2.5, 3.4, 4.2, 4.9];
+                            for (idx, (tier_mesh, &ty)) in
+                                pine_tiers.iter().zip(tier_y.iter()).enumerate()
+                            {
+                                let tilt_x = ((idx as f32 * 1.7 + yaw).sin()) * 0.07;
+                                let tilt_z = ((idx as f32 * 2.3 + yaw).cos()) * 0.07;
+                                let tier_rot = Quat::from_euler(
+                                    EulerRot::YXZ,
+                                    idx as f32 * 0.95,
+                                    tilt_x,
+                                    tilt_z,
+                                );
+                                parent.spawn((
+                                    Mesh3d(tier_mesh.clone()),
+                                    MeshMaterial3d(foliage_mat.clone()),
+                                    Transform::from_xyz(0.0, ty, 0.0).with_rotation(tier_rot),
+                                    WindSway {
+                                        base_rotation: tier_rot,
+                                        phase: world_x * 0.13 + world_z * 0.17 + idx as f32 * 0.4,
+                                        amplitude: 0.018 + idx as f32 * 0.005,
+                                        speed: 1.35,
+                                    },
+                                ));
+                            }
+                        });
+                } else {
+                    // Broadleaf Oak: tapered trunk + 4 angled primary limbs + 7 asymmetric foliage lobes
+                    commands
+                        .spawn((
+                            Transform::from_xyz(world_x, height - 0.15, world_z)
+                                .with_rotation(root_rot)
+                                .with_scale(Vec3::splat(scale)),
+                            Visibility::default(),
+                        ))
+                        .with_children(|parent| {
+                            parent.spawn((
+                                Mesh3d(oak_trunk.clone()),
+                                MeshMaterial3d(bark_mat.clone()),
+                                Transform::IDENTITY,
+                            ));
+                            // 4 angled primary limbs
+                            for limb_i in 0..4 {
+                                let a = limb_i as f32 * (TAU / 4.0) + 0.35;
+                                let limb_rot = Quat::from_rotation_y(a)
+                                    * Quat::from_rotation_z(0.58 + (limb_i % 2) as f32 * 0.14);
+                                parent.spawn((
+                                    Mesh3d(oak_limb.clone()),
+                                    MeshMaterial3d(bark_mat.clone()),
+                                    Transform::from_xyz(0.0, 2.3 + (limb_i % 2) as f32 * 0.35, 0.0)
+                                        .with_rotation(limb_rot),
+                                ));
+                            }
+                            // 7 asymmetric, jittered foliage lobes
+                            let lobe_offsets = [
+                                Vec3::new(0.0, 4.7, 0.0),
+                                Vec3::new(1.25, 3.9, 0.35),
+                                Vec3::new(-1.15, 4.0, 0.55),
+                                Vec3::new(0.35, 3.8, -1.25),
+                                Vec3::new(-0.65, 3.7, -1.05),
+                                Vec3::new(0.85, 4.4, -0.55),
+                                Vec3::new(-0.75, 4.5, 0.75),
+                            ];
+                            for (i, &off) in lobe_offsets.iter().enumerate() {
+                                let lobe_rot = Quat::from_euler(
+                                    EulerRot::YXZ,
+                                    i as f32 * 1.1,
+                                    0.12 * (i as f32).sin(),
+                                    0.12 * (i as f32).cos(),
+                                );
+                                parent.spawn((
+                                    Mesh3d(oak_lobes[i % oak_lobes.len()].clone()),
+                                    MeshMaterial3d(foliage_mat.clone()),
+                                    Transform::from_translation(off)
+                                        .with_rotation(lobe_rot)
+                                        .with_scale(Vec3::splat(0.85 + (i % 3) as f32 * 0.14)),
+                                    WindSway {
+                                        base_rotation: lobe_rot,
+                                        phase: world_x * 0.11 + world_z * 0.19 + i as f32 * 0.35,
+                                        amplitude: 0.025,
+                                        speed: 1.5,
+                                    },
+                                ));
+                            }
+                        });
+                }
+            } else if noise < 0.24 {
+                // Weathered boulder (snowy at high altitude, mossy below)
+                let mesh = if elev_norm > 0.76 {
+                    snowy_boulder.clone()
+                } else {
+                    mossy_boulder.clone()
+                };
                 commands.spawn((
-                    Mesh3d(tree_trunk.clone()),
-                    MeshMaterial3d(tree_trunk_mat.clone()),
-                    Transform::from_xyz(world_x, height + 1.6, world_z),
-                ));
-                commands.spawn((
-                    Mesh3d(tree_foliage.clone()),
-                    MeshMaterial3d(tree_foliage_mat.clone()),
-                    Transform::from_xyz(world_x, height + 4.0, world_z)
-                        .with_scale(Vec3::new(1.0, 1.1, 1.0)),
-                ));
-            } else if height > 8.0 && noise < 0.26 {
-                commands.spawn((
-                    Mesh3d(rock.clone()),
+                    Mesh3d(mesh),
                     MeshMaterial3d(rock_mat.clone()),
-                    Transform::from_xyz(world_x, height + 0.9, world_z)
-                        .with_rotation(Quat::from_rotation_y(noise * std::f32::consts::TAU))
-                        .with_scale(Vec3::new(1.0 + noise, 0.8 + noise * 0.3, 1.0)),
+                    Transform::from_xyz(world_x, height + 0.35 * scale, world_z)
+                        .with_rotation(Quat::from_rotation_y(yaw))
+                        .with_scale(Vec3::new(scale * 1.15, scale * 0.85, scale)),
+                ));
+            } else if noise < 0.34 && elev_norm < 0.65 {
+                // Lowland shrub / bush with subtle wind sway
+                let rot = Quat::from_rotation_y(yaw);
+                commands.spawn((
+                    Mesh3d(bush_mesh.clone()),
+                    MeshMaterial3d(foliage_mat.clone()),
+                    Transform::from_xyz(world_x, height + 0.35, world_z)
+                        .with_rotation(rot)
+                        .with_scale(Vec3::new(scale * 1.2, scale * 0.75, scale * 1.1)),
+                    WindSway {
+                        base_rotation: rot,
+                        phase: world_x * 0.23 + world_z * 0.29,
+                        amplitude: 0.03,
+                        speed: 1.8,
+                    },
                 ));
             }
         }

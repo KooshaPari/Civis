@@ -105,7 +105,7 @@ impl WorldEngineStyle {
                 "Elevated plateaus, terraced canyonlands, alpine ridges, and basin lakes."
             }
             Self::OsmImport => {
-                "Samples a local elevation grid (PGM/PNG/CSV/JSON) with zero network access."
+                "Samples a local elevation grid (PGM or CSV/whitespace matrix) with zero network access."
             }
         }
     }
@@ -640,8 +640,7 @@ impl CompositeSeed {
     #[must_use]
     pub fn effective_seed(&self) -> u64 {
         let mixed = splitmix64(
-            self.base_value
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            self.base_value.wrapping_mul(0x9E37_79B9_7F4A_7C15)
                 ^ self.tail_value.rotate_left(23)
                 ^ 0xC1F1_5EED_D3AD_BEEF,
         );
@@ -762,7 +761,10 @@ impl OsmHeightmapSource {
         if width < 2 || height < 2 {
             return Err("OSM heightmap grid must be at least 2x2.".to_string());
         }
-        if elevations.len() != width * height {
+        let expected = width
+            .checked_mul(height)
+            .ok_or_else(|| "OSM heightmap dimensions overflow.".to_string())?;
+        if elevations.len() != expected {
             return Err(format!(
                 "OSM heightmap length {} does not match {}x{}.",
                 elevations.len(),
@@ -772,7 +774,13 @@ impl OsmHeightmapSource {
         }
         let cleaned = elevations
             .into_iter()
-            .map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
+            .map(|v| {
+                if v.is_finite() {
+                    v.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
             .collect();
         Ok(Self {
             width,
@@ -785,13 +793,17 @@ impl OsmHeightmapSource {
     /// Decode ASCII (`P2`) or binary (`P5`) PGM elevation files natively.
     pub fn from_pgm_bytes(bytes: &[u8], source_name: impl Into<String>) -> Result<Self, String> {
         let mut idx = 0usize;
+        // Netpbm whitespace: TAB(0x09) LF(0x0A) VT(0x0B) FF(0x0C) CR(0x0D) SPACE(0x20).
+        let is_pgm_ws = |b: u8| matches!(b, 0x09..=0x0D | 0x20);
         let skip_ws_and_comments = |data: &[u8], pos: &mut usize| {
             while *pos < data.len() {
                 let b = data[*pos];
-                if b.is_ascii_whitespace() {
+                if is_pgm_ws(b) {
                     *pos += 1;
                 } else if b == b'#' {
-                    while *pos < data.len() && data[*pos] != b'\n' {
+                    // A PGM comment runs to end of line, including embedded spaces.
+                    // Stop at CR or LF; the whitespace branch below consumes CRLF.
+                    while *pos < data.len() && data[*pos] != b'\n' && data[*pos] != b'\r' {
                         *pos += 1;
                     }
                 } else {
@@ -802,7 +814,7 @@ impl OsmHeightmapSource {
         let next_token = |data: &[u8], pos: &mut usize| -> Option<String> {
             skip_ws_and_comments(data, pos);
             let start = *pos;
-            while *pos < data.len() && !data[*pos].is_ascii_whitespace() && data[*pos] != b'#' {
+            while *pos < data.len() && !is_pgm_ws(data[*pos]) && data[*pos] != b'#' {
                 *pos += 1;
             }
             if start == *pos {
@@ -814,7 +826,9 @@ impl OsmHeightmapSource {
 
         let magic = next_token(bytes, &mut idx).ok_or_else(|| "Empty PGM file.".to_string())?;
         if magic != "P2" && magic != "P5" {
-            return Err(format!("Unsupported PGM magic '{magic}' (expected P2 or P5)."));
+            return Err(format!(
+                "Unsupported PGM magic '{magic}' (expected P2 or P5)."
+            ));
         }
         let w: usize = next_token(bytes, &mut idx)
             .and_then(|s| s.parse().ok())
@@ -827,31 +841,57 @@ impl OsmHeightmapSource {
             .filter(|&v| v > 0)
             .ok_or_else(|| "Invalid PGM maxval.".to_string())?;
 
-        let mut elevations = Vec::with_capacity(w * h);
+        let sample_count = w
+            .checked_mul(h)
+            .ok_or_else(|| "PGM dimensions overflow.".to_string())?;
+        // Validate payload size before allocating: a tiny untrusted file with a
+        // huge header must not request a huge Vec. P2 needs at least one byte
+        // per token; P5 needs one byte per cell, or two when maxval > 255.
+        let expected_bytes = sample_count
+            .checked_mul(if magic == "P2" {
+                1
+            } else if maxval > 255 {
+                2
+            } else {
+                1
+            })
+            .ok_or_else(|| "PGM payload size overflow.".to_string())?;
+        if magic == "P5" {
+            // Next token left the first separator byte unconsumed. Consume one
+            // separator byte, then a trailing LF for CRLF, so a whitespace-valued
+            // first pixel is preserved.
+            if idx < bytes.len() && is_pgm_ws(bytes[idx]) {
+                idx += 1;
+                if idx < bytes.len() && bytes[idx] == b'\n' {
+                    idx += 1;
+                }
+            }
+        }
+        if bytes.len().saturating_sub(idx) < expected_bytes {
+            return Err(if magic == "P2" {
+                "Truncated ASCII PGM data.".to_string()
+            } else {
+                "Truncated binary PGM payload.".to_string()
+            });
+        }
+        let mut elevations = Vec::with_capacity(sample_count);
         if magic == "P2" {
-            for _ in 0..(w * h) {
+            for _ in 0..sample_count {
                 let val: f32 = next_token(bytes, &mut idx)
                     .and_then(|s| s.parse().ok())
                     .ok_or_else(|| "Truncated ASCII PGM data.".to_string())?;
                 elevations.push((val / maxval as f32).clamp(0.0, 1.0));
             }
         } else {
-            if idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-                idx += 1;
-            }
-            let expected_bytes = if maxval > 255 { w * h * 2 } else { w * h };
-            if bytes.len().saturating_sub(idx) < expected_bytes {
-                return Err("Truncated binary PGM payload.".to_string());
-            }
             if maxval > 255 {
-                for i in 0..(w * h) {
+                for i in 0..sample_count {
                     let hi = u16::from(bytes[idx + i * 2]);
                     let lo = u16::from(bytes[idx + i * 2 + 1]);
                     let val = f32::from((hi << 8) | lo);
                     elevations.push((val / maxval as f32).clamp(0.0, 1.0));
                 }
             } else {
-                for i in 0..(w * h) {
+                for i in 0..sample_count {
                     elevations.push((f32::from(bytes[idx + i]) / maxval as f32).clamp(0.0, 1.0));
                 }
             }
@@ -867,11 +907,23 @@ impl OsmHeightmapSource {
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            let vals: Vec<f32> = trimmed
-                .split(|c: char| c == ',' || c.is_whitespace())
-                .filter(|tok| !tok.is_empty())
-                .filter_map(|tok| tok.parse::<f32>().ok())
-                .collect();
+            let has_comma = trimmed.contains(',');
+            let vals: Result<Vec<f32>, String> = if has_comma {
+                trimmed
+                    .split(',')
+                    .map(|tok| {
+                        tok.trim()
+                            .parse::<f32>()
+                            .map_err(|_| format!("Invalid CSV cell '{}'.", tok.trim()))
+                    })
+                    .collect()
+            } else {
+                Ok(trimmed
+                    .split_whitespace()
+                    .filter_map(|tok| tok.parse::<f32>().ok())
+                    .collect())
+            };
+            let vals = vals?;
             if !vals.is_empty() {
                 rows.push(vals);
             }
@@ -899,11 +951,7 @@ impl OsmHeightmapSource {
         let mut elevations = Vec::with_capacity(width * height);
         for row in rows {
             for v in row {
-                let norm = if needs_norm {
-                    (v - min_v) / span
-                } else {
-                    v
-                };
+                let norm = if needs_norm { (v - min_v) / span } else { v };
                 elevations.push(norm.clamp(0.0, 1.0));
             }
         }
@@ -1040,7 +1088,9 @@ pub fn sample_style_elevation_norm(
             // Soft terracing for realistic highland plateaus and stepped basins.
             let terraced = (macro_h * 6.0).floor() / 6.0 * 0.35 + macro_h * 0.65;
             let ridges = ridged_fbm2(wx * 8.5, wz * 8.5, 5, seed ^ 0xAABB);
-            let canyon_carve = (1.0 - ((fbm2(wx * 4.2, wz * 4.2, 4, seed ^ 0xCCDD) - 0.5).abs() * 6.0).clamp(0.0, 1.0)) * 0.22;
+            let canyon_carve = (1.0
+                - ((fbm2(wx * 4.2, wz * 4.2, 4, seed ^ 0xCCDD) - 0.5).abs() * 6.0).clamp(0.0, 1.0))
+                * 0.22;
             let h = (0.18 + terraced * 0.58 + ridges * 0.32 - canyon_carve) * (0.25 + 0.75 * edge);
             h.clamp(0.0, 1.0)
         }
@@ -1097,8 +1147,10 @@ impl GeneratedTerrainField {
         let z1 = (z0 + 1).min(g - 1);
         let tx = gx - x0 as f32;
         let tz = gz - z0 as f32;
-        let a = self.heights[z0 * g + x0] + (self.heights[z0 * g + x1] - self.heights[z0 * g + x0]) * tx;
-        let b = self.heights[z1 * g + x0] + (self.heights[z1 * g + x1] - self.heights[z1 * g + x0]) * tx;
+        let a = self.heights[z0 * g + x0]
+            + (self.heights[z0 * g + x1] - self.heights[z0 * g + x0]) * tx;
+        let b = self.heights[z1 * g + x0]
+            + (self.heights[z1 * g + x1] - self.heights[z1 * g + x0]) * tx;
         a + (b - a) * tz
     }
 
@@ -1141,7 +1193,8 @@ pub fn generate_world_field<F>(
 where
     F: FnMut(u8, u8, &str),
 {
-    let grid = grid.max(32);
+    const MAX_GRID: usize = 4096;
+    let grid = grid.clamp(32, MAX_GRID);
     let composite = CompositeSeed::from_spec(spec);
     let seed = composite.effective_seed();
     let world_extent_m = spec.world_size.extent_m();
@@ -1195,7 +1248,8 @@ where
         seed,
     );
 
-    let spawn_focus_xz = find_best_spawn_focus(&heights, &biomes, grid, world_extent_m, water_level_m);
+    let spawn_focus_xz =
+        find_best_spawn_focus(&heights, &biomes, grid, world_extent_m, water_level_m);
     let land_count = heights.iter().filter(|&&h| h >= water_level_m).count();
     let land_fraction = land_count as f32 / heights.len() as f32;
     let peak_elevation_m = heights.iter().copied().fold(0.0_f32, f32::max);
@@ -1204,9 +1258,16 @@ where
         "No local OSM/heightmap file selected; using procedural coastal valley fallback."
             .to_string()
     } else if let Some(osm) = osm.filter(|_| spec.world_style == WorldEngineStyle::OsmImport) {
-        format!("Imported {} ({}x{})", osm.source_name, osm.width, osm.height)
+        format!(
+            "Imported {} ({}x{})",
+            osm.source_name, osm.width, osm.height
+        )
     } else {
-        format!("{} · {:.0}% land", spec.world_style.label(), land_fraction * 100.0)
+        format!(
+            "{} · {:.0}% land",
+            spec.world_style.label(),
+            land_fraction * 100.0
+        )
     };
 
     GeneratedTerrainField {
@@ -1391,13 +1452,16 @@ fn carve_rivers_grid(
     for (h, &f) in heights.iter_mut().zip(flow.iter()) {
         if *h > water_level_m && f > river_threshold {
             count += 1;
-            let depth = (((f - river_threshold) / river_threshold).sqrt().min(1.5)) * 3.2 * strength;
+            let depth =
+                (((f - river_threshold) / river_threshold).sqrt().min(1.5)) * 3.2 * strength;
             *h = (*h - depth).max(water_level_m - 0.6);
         }
     }
     count
 }
 
+// Private worldgen stage: inputs are independent scalar knobs from one call site; a params struct adds no clarity.
+#[allow(clippy::too_many_arguments)]
 fn classify_climate_and_biomes(
     heights: &[f32],
     flow: &[f32],
@@ -1424,7 +1488,8 @@ fn classify_climate_and_biomes(
             let nx = x as f32 / (grid - 1) as f32;
             let i = z * grid + x;
             let h = heights[i];
-            let alt = ((h - water_level_m) / (height_scale - water_level_m).max(1.0)).clamp(0.0, 1.0);
+            let alt =
+                ((h - water_level_m) / (height_scale - water_level_m).max(1.0)).clamp(0.0, 1.0);
 
             let micro_t = (fbm2(nx * 6.0, nz * 6.0, 3, seed ^ 0x7171) - 0.5) * 0.16;
             let base_temp = (1.0 - lat * 0.85) - alt * 0.80 + micro_t;
@@ -1526,10 +1591,16 @@ fn find_best_spawn_focus(
         let idx = heights
             .iter()
             .enumerate()
-            .fold((0usize, f32::MIN), |acc, (i, &h)| if h > acc.1 { (i, h) } else { acc })
+            .fold(
+                (0usize, f32::MIN),
+                |acc, (i, &h)| if h > acc.1 { (i, h) } else { acc },
+            )
             .0;
         let cell = extent_m / (grid - 1) as f32;
-        return [(idx % grid) as f32 * cell - half, (idx / grid) as f32 * cell - half];
+        return [
+            (idx % grid) as f32 * cell - half,
+            (idx / grid) as f32 * cell - half,
+        ];
     }
     best_xz
 }
@@ -1550,9 +1621,15 @@ pub fn fbm2(x: f32, z: f32, octaves: u32, seed: u64) -> f32 {
     let mut amp = 1.0_f32;
     let mut freq = 1.0_f32;
     let mut norm = 0.0_f32;
+    let octaves = octaves.min(16);
     for oct in 0..octaves {
         let oct_seed = seed ^ (u64::from(oct).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        sum += value_noise2(x * freq, z * freq, oct_seed) * amp;
+        let sx = x * freq;
+        let sz = z * freq;
+        if !sx.is_finite() || !sz.is_finite() {
+            break;
+        }
+        sum += value_noise2(sx, sz, oct_seed) * amp;
         norm += amp;
         freq *= 2.03;
         amp *= 0.5;
@@ -1572,9 +1649,15 @@ pub fn ridged_fbm2(x: f32, z: f32, octaves: u32, seed: u64) -> f32 {
     let mut amp = 0.5_f32;
     let mut freq = 1.0_f32;
     let mut norm = 0.0_f32;
+    let octaves = octaves.min(16);
     for oct in 0..octaves {
         let oct_seed = seed ^ (u64::from(oct).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-        let n = value_noise2(x * freq, z * freq, oct_seed) * 2.0 - 1.0;
+        let sx = x * freq;
+        let sz = z * freq;
+        if !sx.is_finite() || !sz.is_finite() {
+            break;
+        }
+        let n = value_noise2(sx, sz, oct_seed) * 2.0 - 1.0;
         let r = 1.0 - n.abs();
         sum += r * r * amp;
         norm += amp;
@@ -1673,7 +1756,10 @@ mod tests {
         let field = generate_world_field(&spec, 128, None, |_, _, _| {});
         let min_h = field.heights.iter().copied().fold(f32::MAX, f32::min);
         let max_h = field.heights.iter().copied().fold(f32::MIN, f32::max);
-        assert!(max_h - min_h > 60.0, "expected strong relief, got {min_h}..{max_h}");
+        assert!(
+            max_h - min_h > 60.0,
+            "expected strong relief, got {min_h}..{max_h}"
+        );
         assert!(field.summary.land_fraction > 0.15 && field.summary.land_fraction < 0.85);
         assert!(field.summary.river_cells > 0, "expected carved river cells");
 
@@ -1717,8 +1803,14 @@ mod tests {
                 let min_h = f.heights.iter().copied().fold(f32::MAX, f32::min);
                 let max_h = f.heights.iter().copied().fold(f32::MIN, f32::max);
                 let land = f.summary.land_fraction;
-                assert!(max_h - min_h > 25.0, "{style:?} seed {seed_base}: flat {min_h}..{max_h}");
-                assert!((0.08..=0.92).contains(&land), "{style:?} seed {seed_base}: land {land}");
+                assert!(
+                    max_h - min_h > 25.0,
+                    "{style:?} seed {seed_base}: flat {min_h}..{max_h}"
+                );
+                assert!(
+                    (0.08..=0.92).contains(&land),
+                    "{style:?} seed {seed_base}: land {land}"
+                );
             }
         }
     }
@@ -1733,7 +1825,11 @@ mod tests {
             let f = generate_world_field(&spec, 96, None, |_, _, _| {});
             let [sx, sz] = f.spawn_focus_xz;
             let h = f.sample_height_centered(sx, sz);
-            assert!(h >= f.water_level_m, "{style:?}: spawn {h} below water {}", f.water_level_m);
+            assert!(
+                h >= f.water_level_m,
+                "{style:?}: spawn {h} below water {}",
+                f.water_level_m
+            );
         }
     }
 
@@ -1758,8 +1854,18 @@ mod tests {
         let cold = |c: &[usize; 12]| {
             c[BIOME_TUNDRA as usize] + c[BIOME_TAIGA as usize] + c[BIOME_SNOW as usize]
         };
-        assert!(dry(&arid) > dry(&frozen), "arid {} vs frozen {}", dry(&arid), dry(&frozen));
-        assert!(cold(&frozen) > cold(&arid), "frozen {} vs arid {}", cold(&frozen), cold(&arid));
+        assert!(
+            dry(&arid) > dry(&frozen),
+            "arid {} vs frozen {}",
+            dry(&arid),
+            dry(&frozen)
+        );
+        assert!(
+            cold(&frozen) > cold(&arid),
+            "frozen {} vs arid {}",
+            cold(&frozen),
+            cold(&arid)
+        );
     }
 
     #[test]
@@ -1776,7 +1882,11 @@ mod tests {
     fn seed_parsing_trims_and_accepts_lowercase_tail() {
         let spec = WorldGenSpec::default();
         let c = CompositeSeed::from_spec(&spec);
-        let input = format!("  {}-{}  ", c.base_code.to_ascii_lowercase(), c.tail_code.to_ascii_lowercase());
+        let input = format!(
+            "  {}-{}  ",
+            c.base_code.to_ascii_lowercase(),
+            c.tail_code.to_ascii_lowercase()
+        );
         let parsed = CompositeSeed::parse_with_spec(&input, &spec);
         assert_eq!(parsed.composite.base_code, c.base_code);
         assert_eq!(parsed.tail_matches_settings, Some(true));
@@ -1803,6 +1913,20 @@ mod tests {
     }
 
     #[test]
+    fn pgm_ascii_comments_with_spaces_and_crlf_are_ignored() {
+        // Regression: comment termination must not stop at the first space inside
+        // a comment, otherwise the following PGM tokens are parsed as comment text.
+        let bytes = b"P2\r\n# generated by tool with spaces\r\n2 2\r\n255\r\n# another spaced comment\r\n0 255\r\n128 64\r\n";
+        let osm = OsmHeightmapSource::from_pgm_bytes(bytes, "commented.pgm").expect("pgm");
+        assert_eq!(osm.width, 2);
+        assert_eq!(osm.height, 2);
+        assert!(osm.elevations[0].abs() < 1e-4);
+        assert!((osm.elevations[1] - 1.0).abs() < 1e-4);
+        assert!((osm.elevations[2] - 128.0 / 255.0).abs() < 1e-4);
+        assert!((osm.elevations[3] - 64.0 / 255.0).abs() < 1e-4);
+    }
+
+    #[test]
     fn osm_import_uses_source_name_and_reports_loaded() {
         let osm = OsmHeightmapSource::from_grid(2, 2, vec![0.2; 4], "real.pgm").expect("grid");
         let src = ProceduralTerrainSource {
@@ -1821,3 +1945,4 @@ mod tests {
         assert!(f.summary.status_message.contains("real.pgm"));
     }
 }
+

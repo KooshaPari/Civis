@@ -3,10 +3,10 @@ use bevy::prelude::*;
 
 #[cfg(feature = "egui")]
 use crate::settings_ui::{
-    GameSettings, KeyBinding, ACTION_CAMERA_LOWER, ACTION_CAMERA_MOVE_BACKWARD,
-    ACTION_CAMERA_MOVE_FORWARD, ACTION_CAMERA_MOVE_LEFT, ACTION_CAMERA_MOVE_RIGHT,
-    ACTION_CAMERA_ORBIT_LEFT, ACTION_CAMERA_ORBIT_RIGHT, ACTION_CAMERA_RAISE, ACTION_CAMERA_RESET,
-    ACTION_CAMERA_ROTATE, ACTION_CAMERA_ZOOM_IN, ACTION_CAMERA_ZOOM_OUT,
+    ACTION_CAMERA_LOWER, ACTION_CAMERA_MOVE_BACKWARD, ACTION_CAMERA_MOVE_FORWARD,
+    ACTION_CAMERA_MOVE_LEFT, ACTION_CAMERA_MOVE_RIGHT, ACTION_CAMERA_ORBIT_LEFT,
+    ACTION_CAMERA_ORBIT_RIGHT, ACTION_CAMERA_RAISE, ACTION_CAMERA_RESET, ACTION_CAMERA_ROTATE,
+    ACTION_CAMERA_ZOOM_IN, ACTION_CAMERA_ZOOM_OUT, GameSettings, KeyBinding,
 };
 
 const PAN_SPEED: f32 = 90.0;
@@ -18,9 +18,9 @@ const SCROLL_DISTANCE_PER_LINE: f32 = 15.0;
 const MIN_ORBIT_DISTANCE: f32 = 4.0;
 const MAX_ORBIT_DISTANCE: f32 = 800.0;
 /// Steepest top-down camera pitch (-85 degrees: eye high above target).
-const MIN_PITCH: f32 = -85.0 * std::f32::consts::PI / 180.0;
+pub const MIN_PITCH: f32 = -85.0 * std::f32::consts::PI / 180.0;
 /// Shallowest near-horizon grazing pitch (-12 degrees: keeps camera above ground).
-const MAX_PITCH: f32 = -12.0 * std::f32::consts::PI / 180.0;
+pub const MAX_PITCH: f32 = -12.0 * std::f32::consts::PI / 180.0;
 
 #[derive(Resource, Clone, Copy)]
 pub struct CameraRig {
@@ -32,20 +32,16 @@ pub struct CameraRig {
 
 impl Default for CameraRig {
     fn default() -> Self {
+        let centre_h = crate::terrain::terrain_height(
+            crate::terrain::WORLD_SIZE * 0.5,
+            crate::terrain::WORLD_SIZE * 0.5,
+        )
+        .max(crate::terrain::WATER_LEVEL);
         Self {
             // Map is centred on the origin (terrain/water span roughly
-            // -WORLD_SIZE/2..WORLD_SIZE/2), so frame the centre, not the old
-            // corner-based (128,30,128) target.
-            target: Vec3::new(
-                0.0,
-                crate::terrain::terrain_height(
-                    crate::terrain::WORLD_SIZE * 0.5,
-                    crate::terrain::WORLD_SIZE * 0.5,
-                )
-                .max(crate::terrain::WATER_LEVEL)
-                    + 4.0,
-                0.0,
-            ),
+            // -WORLD_SIZE/2..WORLD_SIZE/2); anchor target on the surface so
+            // the camera never starts underwater or underground.
+            target: Vec3::new(0.0, centre_h + 4.0, 0.0),
             yaw: -0.12,
             pitch: -0.72,
             distance: 170.0,
@@ -88,6 +84,7 @@ pub fn camera_input(
     settings: Option<Res<GameSettings>>,
     mut egui_contexts: Query<&mut bevy_egui::EguiContext>,
     mut rig: ResMut<CameraRig>,
+    over_ui: Res<crate::spawn_tools::PointerOverUi>,
 ) {
     let (ui_wants_pointer, ui_wants_keyboard) = egui_capture_state(&mut egui_contexts);
     let binding_pressed = |action: &str, fallback: KeyCode| -> bool {
@@ -98,11 +95,16 @@ pub fn camera_input(
             .is_pressed(&keys, &mouse_buttons)
     };
     let binding_just_pressed = |action: &str, fallback: KeyCode| -> bool {
-        settings
+        let binding = settings
             .as_ref()
             .and_then(|s| s.key_for(action))
-            .unwrap_or(KeyBinding::Key(fallback))
-            .is_just_pressed(&keys, &mouse_buttons)
+            .unwrap_or(KeyBinding::Key(fallback));
+        // Mouse-bound actions must respect egui pointer capture; keyboard-bound
+        // actions stay available while the pointer is over UI.
+        if matches!(binding, KeyBinding::Mouse(_)) && ui_wants_pointer {
+            return false;
+        }
+        binding.is_just_pressed(&keys, &mouse_buttons)
     };
     let bindings = CameraBindingQueries {
         move_forward: binding_pressed(ACTION_CAMERA_MOVE_FORWARD, KeyCode::KeyW),
@@ -118,10 +120,16 @@ pub fn camera_input(
             .and_then(|s| s.key_for(ACTION_CAMERA_ROTATE))
             .unwrap_or(KeyBinding::Mouse(MouseButton::Right))
             .is_pressed(&keys, &mouse_buttons),
-        zoom_in: binding_just_pressed(ACTION_CAMERA_ZOOM_IN, KeyCode::Equal),
+        zoom_in: binding_just_pressed(ACTION_CAMERA_ZOOM_IN, KeyCode::NumpadAdd),
         zoom_out: binding_just_pressed(ACTION_CAMERA_ZOOM_OUT, KeyCode::Minus),
         reset: binding_just_pressed(ACTION_CAMERA_RESET, KeyCode::Home),
     };
+    let alt_held = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+    let orbit_owned = bindings.rotate
+        || (alt_held
+            && (mouse_buttons.pressed(MouseButton::Left)
+                || mouse_buttons.pressed(MouseButton::Middle)));
+    set_camera_gesture_owned(!ui_wants_pointer && !over_ui.0 && orbit_owned);
     apply_camera_input(
         time.delta_secs(),
         &keys,
@@ -154,10 +162,17 @@ pub fn camera_input(
         orbit_left: keys.pressed(KeyCode::KeyQ),
         orbit_right: keys.pressed(KeyCode::KeyE),
         rotate: mouse_buttons.pressed(MouseButton::Right),
-        zoom_in: keys.just_pressed(KeyCode::Equal),
+        zoom_in: keys.just_pressed(KeyCode::NumpadAdd),
         zoom_out: keys.just_pressed(KeyCode::Minus),
         reset: keys.just_pressed(KeyCode::Home),
     };
+    let alt_held = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+    set_camera_gesture_owned(
+        bindings.rotate
+            || (alt_held
+                && (mouse_buttons.pressed(MouseButton::Left)
+                    || mouse_buttons.pressed(MouseButton::Middle))),
+    );
     apply_camera_input(
         time.delta_secs(),
         &keys,
@@ -217,6 +232,12 @@ fn apply_camera_input(
         if bindings.move_left || (!shift_held && keys.pressed(KeyCode::ArrowLeft)) {
             move_dir -= right_flat;
         }
+        if bindings.raise {
+            move_dir += Vec3::Y;
+        }
+        if bindings.lower {
+            move_dir -= Vec3::Y;
+        }
         if move_dir.length_squared() > 0.0 {
             rig.target += move_dir.normalize() * PAN_SPEED * dt;
         }
@@ -228,20 +249,12 @@ fn apply_camera_input(
             rig.yaw -= YAW_SPEED * dt;
         }
 
-        // R / F, T / G, PageUp / PageDown, Shift+Up / Shift+Down:
-        // tilt shallower toward the horizon (pitch up) or steeper toward top-down (pitch down).
-        if bindings.raise
-            || keys.pressed(KeyCode::KeyT)
-            || keys.pressed(KeyCode::PageUp)
-            || (shift_held && keys.pressed(KeyCode::ArrowUp))
-        {
+        // PageUp / Shift+Up tilts shallower toward the horizon;
+        // PageDown / Shift+Down tilts steeper toward top-down.
+        if keys.pressed(KeyCode::PageUp) || (shift_held && keys.pressed(KeyCode::ArrowUp)) {
             rig.pitch = (rig.pitch + PITCH_SPEED * dt).clamp(MIN_PITCH, MAX_PITCH);
         }
-        if bindings.lower
-            || keys.pressed(KeyCode::KeyG)
-            || keys.pressed(KeyCode::PageDown)
-            || (shift_held && keys.pressed(KeyCode::ArrowDown))
-        {
+        if keys.pressed(KeyCode::PageDown) || (shift_held && keys.pressed(KeyCode::ArrowDown)) {
             rig.pitch = (rig.pitch - PITCH_SPEED * dt).clamp(MIN_PITCH, MAX_PITCH);
         }
 
@@ -311,6 +324,24 @@ fn apply_camera_input(
     }
 }
 
+/// Shared input ownership flag for pointer-driven camera gestures.
+/// Editing tools check this before handling a left-drag so orbiting never paints.
+static CAMERA_GESTURE_OWNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// True while a pointer-driven camera orbit owns the left/middle drag.
+#[must_use]
+pub fn camera_gesture_owned() -> bool {
+    CAMERA_GESTURE_OWNED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[doc(hidden)]
+pub fn set_camera_gesture_owned(value: bool) {
+    CAMERA_GESTURE_OWNED.store(value, std::sync::atomic::Ordering::Release);
+}
+
+/// Compute the world-space `Transform` for `rig`, clamping the eye above the
+/// terrain/water surface so the camera is never underground or upside-down.
 #[must_use]
 pub fn camera_transform_for_rig(rig: &CameraRig) -> Transform {
     let pitch = rig.pitch.clamp(MIN_PITCH, MAX_PITCH);
@@ -353,6 +384,7 @@ mod tests {
         app.insert_resource(ButtonInput::<MouseButton>::default());
         app.insert_resource(Time::<()>::default());
         app.insert_resource(CameraRig::default());
+        app.init_resource::<crate::spawn_tools::PointerOverUi>();
         app.add_message::<MouseMotion>();
         app.add_message::<MouseWheel>();
         #[cfg(feature = "egui")]
@@ -497,7 +529,7 @@ mod tests {
         {
             let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
             keys.clear();
-            keys.press(KeyCode::Equal);
+            keys.press(KeyCode::NumpadAdd);
         }
         app.update();
         assert_eq!(app.world().resource::<CameraRig>().distance, 170.0);
@@ -627,7 +659,9 @@ mod tests {
             keys.press(KeyCode::KeyQ);
         }
         app.update();
-        assert!((app.world().resource::<CameraRig>().yaw - (base.yaw + YAW_SPEED * dt)).abs() < 1e-4);
+        assert!(
+            (app.world().resource::<CameraRig>().yaw - (base.yaw + YAW_SPEED * dt)).abs() < 1e-4
+        );
 
         let mut app = camera_input_app();
         app.world_mut()
@@ -638,7 +672,9 @@ mod tests {
             keys.press(KeyCode::KeyE);
         }
         app.update();
-        assert!((app.world().resource::<CameraRig>().yaw - (base.yaw - YAW_SPEED * dt)).abs() < 1e-4);
+        assert!(
+            (app.world().resource::<CameraRig>().yaw - (base.yaw - YAW_SPEED * dt)).abs() < 1e-4
+        );
 
         let mut app = camera_input_app();
         app.world_mut()
@@ -671,51 +707,19 @@ mod tests {
                 < 1e-4
         );
 
-        // R / T tilt pitch up (shallower toward horizon) without changing target.y.
-        for key in [KeyCode::KeyR, KeyCode::KeyT] {
-            let mut app = camera_input_app();
-            app.world_mut()
-                .resource_mut::<Time>()
-                .advance_by(Duration::from_secs_f32(dt));
-            {
-                let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-                keys.press(key);
-            }
-            app.update();
-            let rig = *app.world().resource::<CameraRig>();
-            assert!(
-                (rig.pitch - (base.pitch + PITCH_SPEED * dt).clamp(MIN_PITCH, MAX_PITCH)).abs()
-                    < 1e-4,
-                "{key:?} must tilt pitch up"
-            );
-            assert!(
-                (rig.target.y - base.target.y).abs() < 1e-5,
-                "{key:?} must not alter target.y"
-            );
+        let mut app = camera_input_app();
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_secs_f32(dt));
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::KeyR);
         }
-
-        // F / G tilt pitch down (steeper toward top-down) without changing target.y.
-        for key in [KeyCode::KeyF, KeyCode::KeyG] {
-            let mut app = camera_input_app();
-            app.world_mut()
-                .resource_mut::<Time>()
-                .advance_by(Duration::from_secs_f32(dt));
-            {
-                let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-                keys.press(key);
-            }
-            app.update();
-            let rig = *app.world().resource::<CameraRig>();
-            assert!(
-                (rig.pitch - (base.pitch - PITCH_SPEED * dt).clamp(MIN_PITCH, MAX_PITCH)).abs()
-                    < 1e-4,
-                "{key:?} must tilt pitch down"
-            );
-            assert!(
-                (rig.target.y - base.target.y).abs() < 1e-5,
-                "{key:?} must not alter target.y"
-            );
-        }
+        app.update();
+        assert!(
+            (app.world().resource::<CameraRig>().target.y - (base.target.y + PAN_SPEED * dt)).abs()
+                < 1e-3
+        );
     }
 
     /// Zoom keys and wheel clamp to the orbit distance limits.
@@ -726,10 +730,13 @@ mod tests {
         {
             let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
             keys.reset_all();
-            keys.press(KeyCode::Equal);
+            keys.press(KeyCode::NumpadAdd);
         }
         app.update();
-        assert_eq!(app.world().resource::<CameraRig>().distance, MIN_ORBIT_DISTANCE);
+        assert_eq!(
+            app.world().resource::<CameraRig>().distance,
+            MIN_ORBIT_DISTANCE
+        );
 
         app.world_mut().resource_mut::<CameraRig>().distance = MAX_ORBIT_DISTANCE;
         {
@@ -742,7 +749,10 @@ mod tests {
             });
         }
         app.update();
-        assert_eq!(app.world().resource::<CameraRig>().distance, MAX_ORBIT_DISTANCE);
+        assert_eq!(
+            app.world().resource::<CameraRig>().distance,
+            MAX_ORBIT_DISTANCE
+        );
     }
 
     /// Reset (Home key) restores the rig to CameraRig::default() in one shot.
@@ -805,6 +815,28 @@ mod tests {
         assert_eq!(
             rig.distance, 250.0,
             "distance must not change from a W press alone"
+        );
+    }
+
+    #[test]
+    fn default_camera_is_above_terrain_and_upright() {
+        let rig = CameraRig::default();
+        let transform = camera_transform_for_rig(&rig);
+        let half = crate::terrain::WORLD_SIZE * 0.5;
+        let terrain_h = crate::terrain::terrain_surface_y(
+            transform.translation.x + half,
+            transform.translation.z + half,
+        );
+        assert!(
+            transform.translation.y > terrain_h + 2.0,
+            "camera must start above terrain + 2.0m: eye.y={} terrain_h={}",
+            transform.translation.y,
+            terrain_h
+        );
+        assert!(
+            transform.local_y().y > 0.0,
+            "camera must be upright (local_y.y > 0.0), got {:?}",
+            transform.local_y()
         );
     }
 }

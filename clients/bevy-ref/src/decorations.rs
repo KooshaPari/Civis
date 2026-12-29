@@ -19,7 +19,7 @@ use crate::pbr_materials::{procedural_pom_material, ProceduralSurfaceKind};
 use crate::terrain::{hash, terrain_height, HEIGHT_SCALE, WATER_LEVEL};
 
 /// Gentle wind sway animation parameters for tree crowns and bushes.
-#[derive(Component, Debug, Clone, Copy)]
+#[derive(Component, Clone, Copy)]
 pub struct WindSway {
     pub base_rotation: Quat,
     pub phase: f32,

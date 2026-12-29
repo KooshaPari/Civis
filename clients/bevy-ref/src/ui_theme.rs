@@ -1151,7 +1151,6 @@ pub fn paint_cluster_icon_label(
     );
 }
 
-
 // ===========================================================================
 // Reusable Liquid-Glass + Geist + Subtle-Skeuomorphism Widget Primitives
 // ===========================================================================
@@ -1269,8 +1268,7 @@ pub fn glass_panel<R>(
 pub fn section_header(ui: &mut egui::Ui, title: &str, subtitle: Option<&str>) {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        let (tick_rect, _) =
-            ui.allocate_exact_size(egui::vec2(3.0, 16.0), egui::Sense::hover());
+        let (tick_rect, _) = ui.allocate_exact_size(egui::vec2(3.0, 16.0), egui::Sense::hover());
         ui.painter()
             .rect_filled(tick_rect, egui::CornerRadius::same(1), NEON);
         ui.label(
@@ -1306,10 +1304,26 @@ pub fn kv_row(ui: &mut egui::Ui, key: &str, value: &str, value_color: Option<egu
 pub fn badge(ui: &mut egui::Ui, text: &str, kind: BadgeKind) {
     let (stroke_col, text_col, fill_col) = match kind {
         BadgeKind::Neutral => (STEEL_300, TEXT_MID, GRAPHITE_800),
-        BadgeKind::Accent => (NEON, NEON_HI, egui::Color32::from_rgba_premultiplied(18, 34, 36, 220)),
-        BadgeKind::Warning => (AMBER, AMBER_HI, egui::Color32::from_rgba_premultiplied(40, 30, 14, 220)),
-        BadgeKind::Danger => (DANGER, DANGER, egui::Color32::from_rgba_premultiplied(44, 16, 22, 220)),
-        BadgeKind::Ok => (OK, OK, egui::Color32::from_rgba_premultiplied(16, 38, 26, 220)),
+        BadgeKind::Accent => (
+            NEON,
+            NEON_HI,
+            egui::Color32::from_rgba_premultiplied(18, 34, 36, 220),
+        ),
+        BadgeKind::Warning => (
+            AMBER,
+            AMBER_HI,
+            egui::Color32::from_rgba_premultiplied(40, 30, 14, 220),
+        ),
+        BadgeKind::Danger => (
+            DANGER,
+            DANGER,
+            egui::Color32::from_rgba_premultiplied(44, 16, 22, 220),
+        ),
+        BadgeKind::Ok => (
+            OK,
+            OK,
+            egui::Color32::from_rgba_premultiplied(16, 38, 26, 220),
+        ),
     };
     egui::Frame::NONE
         .fill(fill_col)
@@ -1424,7 +1438,11 @@ pub fn tab_rail_item(
 ) -> egui::Response {
     let width = ui.available_width().max(150.0);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 36.0), egui::Sense::click());
-    let t = smooth_hover_factor(ui, ui.make_persistent_id(id).with("rail"), selected || resp.hovered());
+    let t = smooth_hover_factor(
+        ui,
+        ui.make_persistent_id(id).with("rail"),
+        selected || resp.hovered(),
+    );
     let p = ui.painter();
 
     let fill = if selected {
@@ -1664,7 +1682,10 @@ pub fn setting_row_slider(
                                     |ui| {
                                         ui.label(
                                             egui::RichText::new(formatted)
-                                                .font(egui::FontId::new(12.5, FontFamily::Monospace))
+                                                .font(egui::FontId::new(
+                                                    12.5,
+                                                    FontFamily::Monospace,
+                                                ))
                                                 .color(NEON_HI),
                                         );
                                     },
@@ -1731,7 +1752,10 @@ pub fn setting_row_slider_u32(
                                     |ui| {
                                         ui.label(
                                             egui::RichText::new(formatted)
-                                                .font(egui::FontId::new(12.5, FontFamily::Monospace))
+                                                .font(egui::FontId::new(
+                                                    12.5,
+                                                    FontFamily::Monospace,
+                                                ))
                                                 .color(NEON_HI),
                                         );
                                     },

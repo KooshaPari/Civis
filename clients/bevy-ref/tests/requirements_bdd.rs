@@ -1,8 +1,8 @@
 use civ_voxel::{
+    ChunkId, ChunkView, CubicMesher, LodLevel, MaterialId,
     material::{AIR, WATER},
     worldgen,
     worldgen::GenWorld,
-    ChunkId, ChunkView, CubicMesher, LodLevel, MaterialId,
 };
 
 fn linear_index(dims: [usize; 3], x: usize, y: usize, z: usize) -> usize {
@@ -170,7 +170,7 @@ fn requirement_camera_qe_yaw_rf_pitch_wasd_pan_scroll_orbit() {
     use bevy::input::keyboard::KeyCode;
     use bevy::input::mouse::{MouseButton, MouseMotion, MouseScrollUnit, MouseWheel};
     use bevy::prelude::{App, ButtonInput, Time, Update, Vec2, Vec3};
-    use civ_bevy_ref::camera::{camera_input, CameraRig};
+    use civ_bevy_ref::camera::{CameraRig, MAX_PITCH, MIN_PITCH, camera_input};
     use std::time::Duration;
 
     fn camera_input_app() -> App {
@@ -179,6 +179,7 @@ fn requirement_camera_qe_yaw_rf_pitch_wasd_pan_scroll_orbit() {
         app.insert_resource(ButtonInput::<MouseButton>::default());
         app.insert_resource(Time::<()>::default());
         app.insert_resource(CameraRig::default());
+        app.init_resource::<civ_bevy_ref::spawn_tools::PointerOverUi>();
         app.add_message::<MouseMotion>();
         app.add_message::<MouseWheel>();
         app.add_systems(Update, camera_input);
@@ -266,12 +267,12 @@ fn requirement_camera_qe_yaw_rf_pitch_wasd_pan_scroll_orbit() {
     let mut pitch_upper_app = camera_input_app();
     dispatch_camera_input(&mut pitch_upper_app, dt, &[], true, Some(-500.0), None);
     let upper_pitch = pitch_upper_app.world().resource::<CameraRig>().pitch;
-    assert_eq!(upper_pitch, 0.6);
+    assert_eq!(upper_pitch, MAX_PITCH);
 
     let mut pitch_lower_app = camera_input_app();
     dispatch_camera_input(&mut pitch_lower_app, dt, &[], true, Some(1000.0), None);
     let lower_pitch = pitch_lower_app.world().resource::<CameraRig>().pitch;
-    assert_eq!(lower_pitch, -1.5);
+    assert_eq!(lower_pitch, MIN_PITCH);
 
     let mut pan_app = camera_input_app();
     dispatch_camera_input(&mut pan_app, dt, &[KeyCode::KeyR], false, None, None);
@@ -341,7 +342,7 @@ fn requirement_settings_has_gfx_audio_controls_gameplay_tabs() {
     // Graphics, Audio, Controls, Gameplay, Display, World.
     //
     // THEN the public settings_tabs() API should enumerate each one.
-    use civ_bevy_ref::settings_ui::{settings_tabs, SettingsTab};
+    use civ_bevy_ref::settings_ui::{SettingsTab, settings_tabs};
 
     let tabs = settings_tabs();
     assert!(

@@ -1059,6 +1059,8 @@ fn draw_subtool_controls(
                 | SubTool::Stone
                 | SubTool::Lava
                 | SubTool::Gas
+                | SubTool::WaterSource
+                | SubTool::WaterSink
         );
         if show_materials {
             ui.add_space(6.0);
@@ -1116,6 +1118,8 @@ fn draw_subtool_controls(
             SubTool::Water | SubTool::Sand | SubTool::Dirt | SubTool::Stone | SubTool::Lava | SubTool::Gas => {
                 "Click/drag terrain to paint material (Drop/Replace/Fill/Erase)"
             }
+            SubTool::WaterSource => "Click terrain to place a water source emitter (fills basin toward target)",
+            SubTool::WaterSink => "Click terrain to place a water sink emitter (drains basin toward target)",
             SubTool::Raise | SubTool::Lower | SubTool::Flatten | SubTool::PaintBiome => {
                 "Click/drag terrain to sculpt"
             }

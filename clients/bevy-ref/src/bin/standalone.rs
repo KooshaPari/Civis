@@ -199,6 +199,11 @@ fn main() {
     #[cfg(feature = "bevy")]
     app.add_plugins(civ_bevy_ref::disaster_tools::DisasterToolsPlugin);
 
+    // Two-tier hydrology: ploppable WaterSource/WaterSink emitters + terraform-only
+    // catchment/equilibrium heatmap (gizmos + small HUD readout).
+    #[cfg(all(feature = "bevy", feature = "egui"))]
+    app.add_plugins(civ_bevy_ref::hydrology_overlay::HydrologyOverlayPlugin);
+
     // Material brush palette + voxel paint (Powder-Toy-style); bevy+egui.
     #[cfg(feature = "egui")]
     app.add_plugins(civ_bevy_ref::material_brush_ui::MaterialBrushPlugin);

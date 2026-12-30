@@ -173,6 +173,10 @@ fn render_save_slot_browser(
     let has_local_sim = sim.is_some();
 
     crate::ui_theme::ensure_theme_applied(ctx);
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        panel.visible = false;
+        return;
+    }
     let screen = ctx.content_rect();
     egui::Area::new(egui::Id::new("save_load_docked_backdrop"))
         .fixed_pos(screen.min)
@@ -208,6 +212,7 @@ fn render_save_slot_browser(
                                 crate::ui_theme::PillVariant::Secondary,
                                 egui::vec2(84.0, 32.0),
                             )
+                            .on_hover_text("Close save/load panel (Esc)")
                             .clicked()
                             {
                                 open = false;

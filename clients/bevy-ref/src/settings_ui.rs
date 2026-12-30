@@ -1320,7 +1320,10 @@ fn toggle_settings_panel(
             cancel_keybind_capture(&mut capture);
         }
     }
-    if settings.open && settings.action_just_pressed(ACTION_CLOSE_PANEL, &keys, &mouse_buttons) {
+    if settings.open
+        && capture.pending_action.is_none()
+        && settings.action_just_pressed(ACTION_CLOSE_PANEL, &keys, &mouse_buttons)
+    {
         settings.open = false;
         cancel_keybind_capture(&mut capture);
         settings.save();
@@ -1648,6 +1651,7 @@ fn draw_footer(
                 ui_theme::PillVariant::Secondary,
                 egui::vec2(96.0, 34.0),
             )
+            .on_hover_text("Close settings (Esc)")
             .clicked()
             {
                 *open = false;

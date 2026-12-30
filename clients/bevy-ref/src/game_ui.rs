@@ -814,14 +814,14 @@ fn bottom_cluster(
                                         .size(13.0)
                                         .color(if selected { KC_TEXT_1 } else if capable { KC_TEXT_2 } else { KC_TEXT_3 });
                                     let fill = if selected {
-                                        cat.accent.gamma_multiply(0.28)
+                                        cat.accent.gamma_multiply(0.32)
                                     } else if capable {
                                         KC_BG_SOFT.gamma_multiply(0.72)
                                     } else {
                                         KC_BG_SOFT.gamma_multiply(0.35)
                                     };
                                     let stroke = if selected {
-                                        egui::Stroke::new(1.2, cat.accent)
+                                        egui::Stroke::new(1.6, cat.accent)
                                     } else {
                                         egui::Stroke::new(1.0, KC_DIVIDER)
                                     };
@@ -831,11 +831,25 @@ fn bottom_cluster(
                                         .corner_radius(egui::CornerRadius::same(10))
                                         .min_size(egui::vec2(88.0, 30.0));
                                     let resp = ui.add_enabled(capable, btn);
-                                    let resp = resp.on_hover_text(if capable {
-                                        format!("{}  ({})", sub.label(), cat.hotkey)
+                                    let resp = if resp.has_focus() {
+                                        resp.highlight()
+                                    } else {
+                                        resp
+                                    };
+                                    let hover = if capable {
+                                        format!("{} ({}){}", sub.label(), cat.hotkey, if selected { " - selected" } else { "" })
                                     } else {
                                         format!("{} (not wired yet)", sub.label())
+                                    };
+                                    resp.widget_info(|| {
+                                        egui::WidgetInfo::selected(
+                                            egui::WidgetType::Button,
+                                            capable,
+                                            selected,
+                                            format!("{} tool", sub.label()),
+                                        )
                                     });
+                                    let resp = resp.on_hover_text(hover);
                                     if resp.clicked() {
                                         apply_subtool_selection(
                                             sub,
@@ -875,12 +889,12 @@ fn bottom_cluster(
                                 let selected = CATEGORIES[idx].subtools.contains(&active_subtool.current);
                                 let open = active_subtool.open_category == Some(idx);
                                 let fill = if selected {
-                                    category.accent.gamma_multiply(0.24)
+                                    category.accent.gamma_multiply(0.30)
                                 } else {
-                                    KC_BG_SOFT.gamma_multiply(0.45)
+                                    KC_BG_SOFT.gamma_multiply(0.55)
                                 };
                                 let stroke = if selected || open {
-                                    egui::Stroke::new(1.2, category.accent)
+                                    egui::Stroke::new(1.6, category.accent)
                                 } else {
                                     egui::Stroke::new(1.0, KC_DIVIDER)
                                 };
@@ -892,7 +906,26 @@ fn bottom_cluster(
                                     .stroke(stroke)
                                     .corner_radius(egui::CornerRadius::same(14))
                                     .min_size(egui::vec2(86.0, 44.0));
-                                let resp = ui.add(btn).on_hover_text(format!("{} ({})", category.label, category.hotkey));
+                                let resp = ui.add(btn);
+                                let resp = if resp.has_focus() {
+                                    resp.highlight()
+                                } else {
+                                    resp
+                                };
+                                let hover = if selected {
+                                    format!("{} ({}) - selected. Click to toggle drawer.", category.label, category.hotkey)
+                                } else {
+                                    format!("{} ({}). Click to open tools.", category.label, category.hotkey)
+                                };
+                                resp.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::WidgetType::Button,
+                                        true,
+                                        selected || open,
+                                        format!("{} category, hotkey {}", category.label, category.hotkey),
+                                    )
+                                });
+                                let resp = resp.on_hover_text(hover);
                                 if resp.clicked() {
                                     if active_subtool.open_category == Some(idx) {
                                         active_subtool.open_category = None;
@@ -1321,153 +1354,6 @@ fn top_bar_ui(
             }
         });
     });
-}
-
-/// Definition of a single tool palette button.
-struct ToolDef {
-    icon: &'static str,
-    label: &'static str,
-    hotkey: &'static str,
-    tool: Option<SpawnTool>,
-}
-
-/// Bottom bar: tool palette (left) + segmented speed control (right).
-fn tool_palette_ui(
-    ui: &mut egui::Ui,
-    chrome: &HudPanelAssets,
-    active: &mut ActiveTool,
-    _building_kind: &mut BuildingSpawnKind,
-    speed: &mut GameSpeed,
-) {
-    let tools = [
-        ToolDef {
-            icon: "\u{1f449}",
-            label: "Select",
-            hotkey: "\u{21e7}1",
-            tool: Some(SpawnTool::Select),
-        },
-        ToolDef {
-            icon: "\u{1f464}",
-            label: "Spawn",
-            hotkey: "\u{21e7}2",
-            tool: Some(SpawnTool::SpawnCivilian),
-        },
-        ToolDef {
-            icon: "\u{1f3db}",
-            label: "Building",
-            hotkey: "\u{21e7}3",
-            tool: Some(SpawnTool::SpawnBuilding),
-        },
-        ToolDef {
-            icon: "\u{26f0}",
-            label: "Terraform",
-            hotkey: "\u{21e7}5",
-            tool: Some(SpawnTool::Terraform),
-        },
-        ToolDef {
-            icon: "\u{1f4a5}",
-            label: "Destroy",
-            hotkey: "\u{21e7}7",
-            tool: Some(SpawnTool::Destroy),
-        },
-        ToolDef {
-            icon: "\u{1f327}",
-            label: "Weather",
-            hotkey: "\u{21e7}9",
-            tool: Some(SpawnTool::Weather),
-        },
-    ];
-
-    ui.horizontal(|ui| {
-        for def in &tools {
-            let is_active = def.tool == Some(active.tool);
-            if tool_button(ui, chrome, def, is_active).clicked() {
-                if let Some(tool) = def.tool {
-                    active.tool = tool;
-                }
-            }
-        }
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            speed_control_ui(ui, speed);
-        });
-    });
-}
-
-/// Render one 56x56 tool button with emoji + label, accent-highlighted if active.
-///
-/// Hover treatment is layered:
-///   * `fill` lifts from `CHIP_FILL` to `NEON_HI` * 0.18 alpha when hovered
-///   * `stroke` widens from 1.0px to 1.5px and shifts to the hover accent
-///   * `label` brightens from `DIM` to `TEXT_MID`
-///   * The existing `button-hover` texture (when the asset is loaded) is
-///     overlaid on top — purely an enrichment, never the only signal.
-///
-/// The three pure helpers below make this contract unit-testable without
-/// having to construct a full egui::Ui.
-fn tool_button(
-    ui: &mut egui::Ui,
-    chrome: &HudPanelAssets,
-    def: &ToolDef,
-    active: bool,
-) -> egui::Response {
-    let mut bg_idx = None;
-    let mut paint_rect = egui::Rect::NOTHING;
-    let resp = egui::Frame::NONE
-        .fill(tool_button_fill(active, false))
-        .stroke(tool_button_stroke(active, false))
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(4))
-        .show(ui, |ui| {
-            bg_idx = Some(ui.painter().add(egui::Shape::Noop));
-            ui.set_width(48.0);
-            ui.vertical_centered(|ui| {
-                ui.label(egui::RichText::new(def.icon).size(22.0));
-                let lbl = egui::RichText::new(def.label).small();
-                ui.label(if active {
-                    lbl.color(ACCENT).strong()
-                } else {
-                    lbl.color(tool_button_label_color(active, false))
-                });
-            });
-            paint_rect = ui.min_rect();
-        })
-        .response;
-
-    let resp = resp
-        .interact(egui::Sense::click())
-        .on_hover_text(format!("{} ({})", def.label, def.hotkey));
-
-    // Apply the hover variant by repainting the frame's bg+stroke now that
-    // we have the response. egui doesn't let us swap the frame fill after
-    // show(), so we draw a translucent rounded overlay when hovered and
-    // bump the stroke.
-    if resp.hovered() && !active {
-        if let Some(idx) = bg_idx {
-            ui.painter().set(
-                idx,
-                egui::Shape::rect_filled(
-                    paint_rect,
-                    egui::CornerRadius::same(8),
-                    tool_button_fill(active, true),
-                ),
-            );
-        }
-    }
-
-    if let Some(idx) = bg_idx {
-        let bg = if active || resp.hovered() {
-            chrome.texture("button-hover")
-        } else {
-            chrome.texture("button")
-        };
-        if let Some(tex) = bg {
-            ui.painter()
-                .set(idx, hud_texture_shape(tex, paint_rect, 230));
-        }
-    }
-
-    resp
 }
 
 /// Resolve the fill color for the tool button given the (active, hovered) tuple.

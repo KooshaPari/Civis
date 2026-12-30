@@ -77,6 +77,8 @@ pub mod gpu_features;
 pub mod graphics_settings;
 #[cfg(all(feature = "bevy", feature = "egui"))]
 pub mod holocron_panel;
+#[cfg(all(feature = "bevy", feature = "egui"))]
+pub mod hydrology_overlay;
 #[cfg(feature = "bevy")]
 pub mod hud_state;
 #[cfg(feature = "bevy")]

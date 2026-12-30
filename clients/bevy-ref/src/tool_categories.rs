@@ -75,6 +75,9 @@ pub enum SubTool {
     Stone,
     Lava,
     Gas,
+    // Hydrology emitters (CS1/CS2-style ploppable source/sink)
+    WaterSource,
+    WaterSink,
     // Disaster
     Meteor,
     Flood,
@@ -119,6 +122,10 @@ impl SubTool {
             Kill => Some(SpawnTool::Destroy),
             // Material-paint sub-tools arm the material brush exclusively.
             Water | Sand | Dirt | Stone | Lava | Gas => Some(SpawnTool::PaintMaterial),
+            // Hydrology emitters are ploppable world entities handled by
+            // `hydrology_overlay` (not a SpawnTool variant). They are still
+            // active/selectable via `is_active_capable()`.
+            WaterSource | WaterSink => None,
             // No backing variant yet (await Infra Lead enum growth).
             _ => None,
         }
@@ -160,6 +167,12 @@ impl SubTool {
     pub fn is_disaster(self) -> bool {
         use SubTool::*;
         matches!(self, Meteor | Flood | Quake | Storm | Wildfire | Plague)
+    }
+
+    /// True for ploppable hydrology emitters handled by `hydrology_overlay`.
+    #[must_use]
+    pub fn is_hydrology_emitter(self) -> bool {
+        matches!(self, SubTool::WaterSource | SubTool::WaterSink)
     }
 
     /// For the Material-paint sub-tools, the `civ-voxel` material name the brush
@@ -215,6 +228,8 @@ impl SubTool {
             Stone => "\u{1faa8}",
             Lava => "\u{1f30b}",
             Gas => "\u{1f4a8}",
+            WaterSource => "\u{1f6b0}",
+            WaterSink => "\u{1f573}",
             Meteor => "\u{2604}",
             Flood => "\u{1f30a}",
             Quake => "\u{1f30b}",
@@ -264,6 +279,8 @@ impl SubTool {
             Stone => "Stone",
             Lava => "Lava",
             Gas => "Gas",
+            WaterSource => "Water Source",
+            WaterSink => "Water Sink",
             Meteor => "Meteor",
             Flood => "Flood",
             Quake => "Quake",
@@ -283,7 +300,7 @@ impl SubTool {
     /// backing `SpawnTool` or it is an environmental disaster handled by
     /// `disaster_tools` (which has no `SpawnTool` but is still fully active).
     pub fn is_active_capable(self) -> bool {
-        self.spawn_tool().is_some() || self.is_disaster()
+        self.spawn_tool().is_some() || self.is_disaster() || self.is_hydrology_emitter()
     }
 }
 
@@ -347,7 +364,7 @@ pub const CATEGORIES: &[Category] = &[
         label: "Water/Hydro",
         hotkey: "\u{21e7}2",
         accent: ui_theme::ACCENT,
-        subtools: &[Water, Flood, Gas],
+        subtools: &[Water, WaterSource, WaterSink, Flood, Gas],
     },
     Category {
         icon: "\u{1f6e3}",

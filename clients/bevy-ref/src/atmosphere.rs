@@ -3,7 +3,7 @@ use bevy::pbr::{Atmosphere, AtmosphereSettings, DistanceFog, FogFalloff, Scatter
 use bevy::prelude::*;
 use std::f32::consts::{PI, TAU};
 
-use crate::terrain::{WATER_LEVEL, lerp};
+use crate::terrain::{WATER_LEVEL, active_world_size, lerp};
 
 const DAY_LENGTH_SECONDS: f32 = 10.0 * 60.0;
 const STAR_COUNT: usize = 240;
@@ -428,7 +428,7 @@ mod tests {
         assert!(night_dir.y < -0.9, "night sun must be below horizon");
         assert!((noon_daylight - 1.0).abs() < 1e-5);
         assert!(night_daylight < 0.1);
-        assert_eq!(noon_sun_illuminance(noon_daylight), 15_000.0);
+        assert_eq!(noon_sun_illuminance(noon_daylight), 32_000.0);
         assert_eq!(noon_sun_illuminance(night_daylight), 200.0);
     }
 

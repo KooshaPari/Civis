@@ -27,6 +27,7 @@ use std::collections::HashMap;
 use crate::terraform_brush::BrushSettings;
 use crate::material_brush_ui::{self, SelectedMaterial};
 use bevy::ecs::system::SystemParam;
+use crate::direct_control::{direct_control_button_result, DirectControlPin};
 
 /// Active left-panel cluster tab.
 ///
@@ -410,7 +411,6 @@ impl Plugin for GameUiPlugin {
             .add_systems(
                 EguiPrimaryContextPass,
                 // apply_keycap_theme MUST run first: it sets the global egui
-                // apply_keycap_theme MUST run first: it sets the global egui
                 // Style/Visuals (Keycap Palette + holocron chrome) before any
                 // draw call can consume it. load_tool_icons and draw_game_ui
                 // follow in order.
@@ -654,6 +654,8 @@ fn draw_game_ui(
         selected.entity.is_some() || live_selection.0.is_some(),
         &details,
         snapshot.factions,
+        &mut dock_brush.direct_control_pin,
+        &selected,
     );
 
     bottom_cluster(
@@ -673,6 +675,7 @@ fn draw_game_ui(
 struct DockBrushParams<'w> {
     brush: Option<ResMut<'w, BrushSettings>>,
     selected_material: Option<ResMut<'w, SelectedMaterial>>,
+    direct_control_pin: ResMut<'w, DirectControlPin>,
 }
 
 /// Compact needs line for the selection inspector (`F 82% · S 70% · …`).
@@ -724,6 +727,8 @@ fn left_sidebar_cluster(
     has_selection: bool,
     details: &SelectedEntityDetails,
     faction_count: u32,
+    pin: &mut DirectControlPin,
+    selected: &SelectedEntity,
 ) {
     egui::SidePanel::left("civis_left_sidebar_cluster")
         .resizable(false)
@@ -750,9 +755,54 @@ fn left_sidebar_cluster(
                     ui.separator();
                     ui.add_space(6.0);
                     inspector_ui(ui, has_selection, details);
+                    if has_selection {
+                        ui.add_space(8.0);
+                        direct_control_button_ui(ui, pin, selected);
+                    }
                 },
             );
         });
+}
+
+/// Glass button in the left inspector toggling Tier 3 direct control.
+fn direct_control_button_ui(
+    ui: &mut egui::Ui,
+    pin: &mut DirectControlPin,
+    selected: &SelectedEntity,
+) {
+    let active = pin.is_active();
+    let label = egui::RichText::new(pin.button_label())
+        .color(if active { ACCENT } else { KC_TEXT_1 })
+        .strong();
+    let btn = egui::Button::new(label)
+        .fill(if active {
+            ACCENT.gamma_multiply(0.28)
+        } else {
+            KC_BG_SOFT.gamma_multiply(0.72)
+        })
+        .stroke(egui::Stroke::new(
+            1.2,
+            if active { ACCENT } else { KC_DIVIDER },
+        ))
+        .corner_radius(egui::CornerRadius::same(10))
+        .min_size(egui::vec2(220.0, 30.0));
+    let hover = if active {
+        "Release direct control (F8 or Esc)"
+    } else {
+        "Possess the selected entity (F8)"
+    };
+    let clicked = ui.add(btn).on_hover_text(hover).clicked();
+    if let Some(possess) = direct_control_button_result(clicked, selected.entity.is_some(), pin) {
+        if possess {
+            if let Some(entity) = selected.entity {
+                pin.possess(entity);
+                info!("[direct-control] possessed {entity:?} (inspector)");
+            }
+        } else {
+            pin.release();
+            info!("[direct-control] released (inspector)");
+        }
+    }
 }
 
 /// Bottom cluster with tool palette and speed control.

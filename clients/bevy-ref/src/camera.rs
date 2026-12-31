@@ -110,6 +110,7 @@ pub fn camera_input(
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     settings: Option<Res<GameSettings>>,
     mut egui_contexts: Query<&mut bevy_egui::EguiContext>,
+    direct_control: Option<Res<crate::direct_control::DirectControlPin>>,
     mut rig: ResMut<CameraRig>,
 ) {
     let (ui_wants_pointer, ui_wants_keyboard) = egui_capture_state(&mut egui_contexts);
@@ -157,6 +158,7 @@ pub fn camera_input(
         &bindings,
         ui_wants_pointer,
         ui_wants_keyboard,
+        crate::direct_control::camera_pan_suppressed(direct_control.as_deref()),
         &mut rig,
     );
 }
@@ -168,6 +170,7 @@ pub fn camera_input(
     mut mouse_motion: MessageReader<MouseMotion>,
     mut mouse_wheel: MessageReader<MouseWheel>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
+    direct_control: Option<Res<crate::direct_control::DirectControlPin>>,
     mut rig: ResMut<CameraRig>,
 ) {
     let bindings = CameraBindingQueries {
@@ -193,6 +196,7 @@ pub fn camera_input(
         &bindings,
         false,
         false,
+        crate::direct_control::camera_pan_suppressed(direct_control.as_deref()),
         &mut rig,
     );
 }
@@ -222,6 +226,7 @@ fn apply_camera_input(
     bindings: &CameraBindingQueries,
     ui_wants_pointer: bool,
     ui_wants_keyboard: bool,
+    pan_suppressed: bool,
     rig: &mut CameraRig,
 ) {
     let shift_held = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
@@ -231,16 +236,16 @@ fn apply_camera_input(
         let (forward_flat, right_flat) = ground_basis(rig.yaw);
         let mut move_dir = Vec3::ZERO;
 
-        if bindings.move_forward || (!shift_held && keys.pressed(KeyCode::ArrowUp)) {
+        if !pan_suppressed && (bindings.move_forward || (!shift_held && keys.pressed(KeyCode::ArrowUp))) {
             move_dir += forward_flat;
         }
-        if bindings.move_backward || (!shift_held && keys.pressed(KeyCode::ArrowDown)) {
+        if !pan_suppressed && (bindings.move_backward || (!shift_held && keys.pressed(KeyCode::ArrowDown))) {
             move_dir -= forward_flat;
         }
-        if bindings.move_right || (!shift_held && keys.pressed(KeyCode::ArrowRight)) {
+        if !pan_suppressed && (bindings.move_right || (!shift_held && keys.pressed(KeyCode::ArrowRight))) {
             move_dir += right_flat;
         }
-        if bindings.move_left || (!shift_held && keys.pressed(KeyCode::ArrowLeft)) {
+        if !pan_suppressed && (bindings.move_left || (!shift_held && keys.pressed(KeyCode::ArrowLeft))) {
             move_dir -= right_flat;
         }
         if move_dir.length_squared() > 0.0 {

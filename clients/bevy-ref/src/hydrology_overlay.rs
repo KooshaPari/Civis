@@ -6,6 +6,7 @@
 //!   Terrain/Sculpt and Water/Hydro tools).
 
 use bevy::prelude::*;
+use bevy::render::alpha::AlphaMode;
 use bevy_egui::{egui, EguiContexts};
 
 use civ_voxel::hydrology::{
@@ -21,6 +22,10 @@ use crate::ui_theme::{ACCENT, DIM, GOLD, KC_BG_SOFT, KC_DIVIDER, KC_TEXT_1, KC_T
 const EMITTER_TICK_SECS: f32 = 0.75;
 const HEATMAP_RADIUS_CELLS: i32 = 18;
 const HEATMAP_MAX_ARROWS: usize = 220;
+/// Visual radius for the local water-surface disk (world metres).
+pub const WATER_DISK_RADIUS_M: f32 = 24.0;
+/// Minimum water surface thickness/offset above sampled terrain.
+pub(crate) const WATER_SURFACE_EPS: f32 = 0.08;
 
 /// Marker component for a plopped water emitter beacon.
 #[derive(Component, Debug, Clone)]
@@ -39,6 +44,14 @@ pub struct HydrologyEmitter {
     pub eta_ticks: u32,
     /// Ticks applied so far.
     pub ticks_applied: u32,
+    /// Spawned translucent water-surface disk entity (if any).
+    pub water_entity: Option<Entity>,
+    /// Current rendered water surface Y (world units).
+    pub water_y: f32,
+    /// Local basin equilibrium/target water Y (world units).
+    pub target_water_y: f32,
+    /// Water disk radius (world units).
+    pub water_radius: f32,
 }
 
 impl HydrologyEmitter {
@@ -48,6 +61,98 @@ impl HydrologyEmitter {
             EmitterKind::Sink => WaterEmitter::sink(x, z, self.target_elevation, self.flow_rate),
         }
     }
+}
+
+/// Water-surface visual radius for an emitter marker, in world metres.
+#[must_use]
+pub fn emitter_water_radius() -> f32 {
+    WATER_DISK_RADIUS_M
+}
+
+/// Marker for the translucent local basin water-surface mesh owned by an emitter.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct HydrologyWaterSurface {
+    /// Owning emitter entity.
+    pub emitter: Entity,
+}
+
+/// Pure step for local basin water level. Sources rise toward target; sinks drain toward target.
+#[must_use]
+pub fn step_basin_water_level(current_y: f32, target_y: f32, kind: EmitterKind, flow_rate: u32) -> f32 {
+    let rate = (flow_rate.max(1) as f32) * 0.35;
+    match kind {
+        EmitterKind::Source => {
+            if current_y + 0.001 < target_y {
+                (current_y + rate).min(target_y)
+            } else {
+                current_y
+            }
+        }
+        EmitterKind::Sink => {
+            if current_y - 0.001 > target_y {
+                (current_y - rate).max(target_y)
+            } else {
+                current_y
+            }
+        }
+    }
+}
+
+fn emitter_water_target_y(kind: EmitterKind, terrain_level: i32, target_elevation: i32, field_water_level: f32) -> f32 {
+    let target = target_elevation as f32;
+    match kind {
+        EmitterKind::Source => target.max(field_water_level).max(terrain_level as f32 + 0.2),
+        EmitterKind::Sink => target.max(0.0),
+    }
+}
+
+fn emitter_initial_water_y(kind: EmitterKind, terrain_level: i32, target_water_y: f32, field_water_level: f32) -> f32 {
+    match kind {
+        EmitterKind::Source => (terrain_level as f32 + 0.1).min(target_water_y).max(field_water_level.min(target_water_y)),
+        EmitterKind::Sink => target_water_y.max(terrain_level as f32 + 0.1).max(field_water_level),
+    }
+}
+
+fn spawn_water_surface(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    emitter_entity: Entity,
+    kind: EmitterKind,
+    pos: Vec3,
+    water_y: f32,
+    radius: f32,
+) -> Entity {
+    let (base, emissive) = match kind {
+        EmitterKind::Source => (Color::srgba(0.18, 0.62, 0.95, 0.42), LinearRgba::rgb(0.02, 0.10, 0.18)),
+        EmitterKind::Sink => (Color::srgba(0.95, 0.55, 0.20, 0.28), LinearRgba::rgb(0.12, 0.05, 0.01)),
+    };
+    let mesh = meshes.add(Circle::new(radius));
+    let material = materials.add(StandardMaterial {
+        base_color: base,
+        emissive,
+        alpha_mode: AlphaMode::Blend,
+        perceptual_roughness: 0.08,
+        metallic: 0.0,
+        reflectance: 0.35,
+        double_sided: true,
+        cull_mode: None,
+        unlit: false,
+        ..default()
+    });
+    commands
+        .spawn((
+            Name::new(format!("HydrologyWaterSurface:{:?}", kind)),
+            HydrologyWaterSurface { emitter: emitter_entity },
+            Mesh3d(mesh),
+            MeshMaterial3d(material),
+            Transform::from_xyz(pos.x, water_y + WATER_SURFACE_EPS, pos.z)
+                .with_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)),
+            Visibility::Visible,
+            InheritedVisibility::default(),
+            ViewVisibility::default(),
+        ))
+        .id()
 }
 
 /// Runtime state for hydrology overlay.
@@ -168,7 +273,7 @@ fn sample_local_level(field: &terrain::TerrainFieldData, cx: usize, cz: usize, r
 }
 
 /// Spawn a visible emitter beacon when the active tool is WaterSource/WaterSink.
-pub fn spawn_hydrology_emitter_on_click(
+pub(crate) fn spawn_hydrology_emitter_on_click(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -228,7 +333,20 @@ pub fn spawn_hydrology_emitter_on_click(
         ..default()
     });
     let beacon_y = field.sample_height(pos.x, pos.z) + 2.0;
-    commands.spawn((
+    let target_water_y = emitter_water_target_y(kind, terrain_level, target_elevation, water_level as f32);
+    let initial_water_y = emitter_initial_water_y(kind, terrain_level, target_water_y, water_level as f32);
+    let emitter_entity = commands.spawn_empty().id();
+    let water_entity = spawn_water_surface(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        emitter_entity,
+        kind,
+        pos,
+        initial_water_y,
+        WATER_DISK_RADIUS_M,
+    );
+    commands.entity(emitter_entity).insert((
         Name::new(format!("HydrologyEmitter:{label}")),
         HydrologyEmitter {
             kind,
@@ -239,6 +357,10 @@ pub fn spawn_hydrology_emitter_on_click(
             eta_ticks: WaterEmitter::source(0, 0, target_elevation, flow_rate)
                 .eta_ticks(current_level),
             ticks_applied: 0,
+            water_entity: Some(water_entity),
+            water_y: initial_water_y,
+            target_water_y,
+            water_radius: WATER_DISK_RADIUS_M,
         },
         Mesh3d(mesh),
         MeshMaterial3d(material),
@@ -250,16 +372,17 @@ pub fn spawn_hydrology_emitter_on_click(
 
     state.last_cursor = Some(pos);
     info!(
-        "[hydrology] placed {} emitter at ({:.1},{:.1}) target={} flow={}/tick",
-        label, pos.x, pos.z, target_elevation, flow_rate
+        "[hydrology] placed {} emitter at ({:.1},{:.1}) target={} flow={}/tick water_y={:.2}",
+        label, pos.x, pos.z, target_elevation, flow_rate, initial_water_y
     );
 }
 
 /// Tick emitters: adjust local terrain/water proxy and log ETA.
-pub fn tick_hydrology_emitters(
+pub(crate) fn tick_hydrology_emitters(
     time: Res<Time>,
     mut state: ResMut<HydrologyOverlayState>,
-    mut emitters: Query<(&mut HydrologyEmitter, &mut Transform)>,
+    mut emitters: Query<(Entity, &mut HydrologyEmitter, &mut Transform)>,
+    mut water_surfaces: Query<(&HydrologyWaterSurface, &mut Transform), Without<HydrologyEmitter>>,
 ) {
     if emitters.is_empty() {
         return;
@@ -271,7 +394,7 @@ pub fn tick_hydrology_emitters(
 
     // Snapshot once per tick for local-level sampling.
     let field = terrain::snapshot_active_field();
-    for (mut emitter, mut transform) in &mut emitters {
+    for (_entity, mut emitter, mut transform) in &mut emitters {
         let pos = transform.translation;
         let Some((cx, cz)) = world_to_cell_xz(&field, pos) else {
             continue;
@@ -289,6 +412,18 @@ pub fn tick_hydrology_emitters(
         emitter.current_level = next;
         emitter.eta_ticks = sim_emitter.eta_ticks(next);
         emitter.ticks_applied = emitter.ticks_applied.saturating_add(1);
+        emitter.target_water_y = emitter_water_target_y(
+            emitter.kind,
+            observed,
+            emitter.target_elevation,
+            field.water_level,
+        );
+        emitter.water_y = step_basin_water_level(
+            emitter.water_y,
+            emitter.target_water_y,
+            emitter.kind,
+            emitter.flow_rate,
+        );
 
         // Keep beacon hovering above terrain.
         transform.translation.y = field.sample_height(pos.x, pos.z) + 2.0;
@@ -311,6 +446,14 @@ pub fn tick_hydrology_emitters(
             );
         }
 
+        if let Some(water_entity) = emitter.water_entity {
+            if let Ok((_marker, mut water_t)) = water_surfaces.get_mut(water_entity) {
+                water_t.translation.x = pos.x;
+                water_t.translation.z = pos.z;
+                water_t.translation.y = emitter.water_y + WATER_SURFACE_EPS;
+            }
+        }
+
         if emitter.ticks_applied == 1 || emitter.ticks_applied % 5 == 0 || emitter.eta_ticks == 0 {
             let eta = if emitter.eta_ticks == u32::MAX {
                 "inf".to_string()
@@ -318,8 +461,15 @@ pub fn tick_hydrology_emitters(
                 format!("{} ticks", emitter.eta_ticks)
             };
             info!(
-                "[hydrology] emitter {:?} at ({:.1},{:.1}) level={} target={} eta={}",
-                emitter.kind, pos.x, pos.z, emitter.current_level, emitter.target_elevation, eta
+                "[hydrology] emitter {:?} at ({:.1},{:.1}) level={} target={} eta={} water_y={:.2}/{:.2}",
+                emitter.kind,
+                pos.x,
+                pos.z,
+                emitter.current_level,
+                emitter.target_elevation,
+                eta,
+                emitter.water_y,
+                emitter.target_water_y
             );
         }
     }
@@ -789,6 +939,10 @@ mod tests {
             current_level: 4,
             eta_ticks: 3,
             ticks_applied: 0,
+            water_entity: None,
+            water_y: 0.0,
+            target_water_y: 12.0,
+            water_radius: emitter_water_radius(),
         };
         let sim = emitter.as_voxel_emitter(0, 0);
         let next = sim.step(emitter.current_level);
@@ -796,5 +950,60 @@ mod tests {
         emitter.eta_ticks = sim.eta_ticks(next);
         assert_eq!(emitter.current_level, 6);
         assert_eq!(emitter.eta_ticks, 2);
+    }
+
+    #[test]
+    fn basin_water_level_source_fills_and_clamps_at_target() {
+        let mut y = 1.0;
+        for _ in 0..40 {
+            y = step_basin_water_level(y, 5.0, EmitterKind::Source, 2);
+        }
+        assert!((y - 5.0).abs() < 1e-6);
+        let first = step_basin_water_level(1.0, 5.0, EmitterKind::Source, 2);
+        assert!((first - 1.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn basin_water_level_sink_drains_and_clamps_at_target() {
+        let mut y = 9.0;
+        for _ in 0..40 {
+            y = step_basin_water_level(y, 2.0, EmitterKind::Sink, 4);
+        }
+        assert!((y - 2.0).abs() < 1e-6);
+        let first = step_basin_water_level(9.0, 2.0, EmitterKind::Sink, 4);
+        assert!((first - 7.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn basin_water_level_rests_when_reaching_target() {
+        assert_eq!(
+            step_basin_water_level(5.0, 5.0, EmitterKind::Source, 8),
+            5.0
+        );
+        assert_eq!(
+            step_basin_water_level(2.0, 2.0, EmitterKind::Sink, 8),
+            2.0
+        );
+        // A source never drains and a sink never fills past their target.
+        assert_eq!(
+            step_basin_water_level(8.0, 5.0, EmitterKind::Source, 2),
+            8.0
+        );
+        assert_eq!(
+            step_basin_water_level(1.0, 5.0, EmitterKind::Sink, 2),
+            1.0
+        );
+    }
+
+    #[test]
+    fn emitter_target_and_initial_levels_separate_source_and_sink() {
+        let source_target = emitter_water_target_y(EmitterKind::Source, 4, 12, 3.0);
+        let source_initial = emitter_initial_water_y(EmitterKind::Source, 4, source_target, 3.0);
+        assert!((source_target - 12.0).abs() < 1e-6);
+        assert!(source_initial >= 3.0 && source_initial <= source_target);
+        let sink_target = emitter_water_target_y(EmitterKind::Sink, 4, 2, 3.0);
+        let sink_initial = emitter_initial_water_y(EmitterKind::Sink, 4, sink_target, 3.0);
+        assert!((sink_target - 2.0).abs() < 1e-6);
+        assert!(sink_initial > sink_target);
     }
 }

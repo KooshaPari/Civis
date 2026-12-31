@@ -405,7 +405,7 @@ impl Plugin for TerraformBrushPlugin {
 
 /// Standalone/non-voxel terraform applier: mutate active heightfield and update surface mesh.
 #[cfg(not(feature = "voxel"))]
-fn apply_terraform_edits_to_surface_mesh(
+pub(crate) fn apply_terraform_edits_to_surface_mesh(
     mut edits: MessageReader<TerraformEditRequest>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut surface: Query<(&mut Mesh3d, &crate::terrain::SandboxTerrain)>,
@@ -688,7 +688,7 @@ fn stroke_segment(from: Vec3, to: Vec3, radius: f32) -> Vec<Vec3> {
 
 /// Translate a click/drag under the Terraform tool into [`TerraformEditRequest`]
 /// stamps, honouring the egui pointer gate and the shared cursor hit.
-fn emit_terraform_edits(
+pub(crate) fn emit_terraform_edits(
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     settings: Option<Res<GameSettings>>,

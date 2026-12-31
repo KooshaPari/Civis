@@ -50,6 +50,8 @@ pub mod controls_help;
 pub mod decorations;
 #[cfg(all(feature = "bevy", feature = "egui"))]
 pub mod diplomacy_ui;
+#[cfg(feature = "bevy")]
+pub mod direct_control;
 #[cfg(all(feature = "bevy", feature = "egui"))]
 pub mod disaster_tools;
 pub mod emergence_dashboard;
@@ -57,6 +59,8 @@ pub mod emergence_dashboard;
 pub mod entity_inspector;
 #[cfg(all(feature = "bevy", feature = "egui"))]
 pub mod event_feed;
+#[cfg(all(feature = "bevy", feature = "egui"))]
+mod e2e_tests;
 pub mod faction_hud;
 #[cfg(feature = "bevy")]
 pub mod frame_budget;
@@ -191,6 +195,8 @@ pub use civ_voxel::{
     ChunkId, CubicMesher, MaterialId, MeshBuffer, MeshVertex, VoxelWorld, WorldCoord,
 };
 pub use crash_handler::{crash_dir, install_crash_handler};
+#[cfg(feature = "bevy")]
+pub use direct_control::{DirectControlPin, DirectControlPlugin};
 #[cfg(all(feature = "bevy", feature = "egui"))]
 pub use menus::MenusPlugin;
 #[cfg(all(feature = "bevy", feature = "egui"))]

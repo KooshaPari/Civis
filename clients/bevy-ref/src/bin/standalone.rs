@@ -113,6 +113,7 @@ fn main() {
     }
     let app = app
         .add_plugins(civ_bevy_ref::game_ui::GameUiPlugin)
+        .add_plugins(civ_bevy_ref::direct_control::DirectControlPlugin)
         .add_plugins(civ_bevy_ref::emergence_dashboard::EmergenceDashboardPlugin)
         .add_plugins(civ_bevy_ref::tech_tree_ui::TechTreeUiPlugin)
         .add_plugins(civ_bevy_ref::diplomacy_ui::DiplomacyUiPlugin)

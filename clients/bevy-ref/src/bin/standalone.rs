@@ -11,6 +11,7 @@ use civ_bevy_ref::gltf_models::GltfModelsPlugin;
 use civ_bevy_ref::graphics_settings::GraphicsSettingsPlugin;
 #[cfg(feature = "gi")]
 use civ_bevy_ref::lighting_gi::SolariGiPlugin;
+use civ_bevy_ref::menus::AppState;
 #[cfg(feature = "voxel")]
 use civ_bevy_ref::ocean::OceanPlugin;
 #[cfg(feature = "egui")]
@@ -21,14 +22,18 @@ use civ_bevy_ref::{
         WaterSurface,
     },
     camera::{camera_input, update_camera, CameraRig},
-    decorations::{animate_foliage_wind, spawn_decorations},
+    decorations::{animate_foliage_wind, spawn_decorations_for_active_field, SandboxDecoration},
     gpu_features::GpuFeaturesPlugin,
     live_attach::LiveAttachPlugin,
     native_backend::native_render_plugin,
     native_window_lifecycle::NativeWindowLifecyclePlugin,
     post_fx::PostFxSettings,
     resolve_attach_mode_from_env,
-    terrain::{terrain_mesh, WORLD_SIZE},
+    terrain::{
+        active_water_level, active_world_size, bedrock_underside_mesh_for_size,
+        install_generated_field, refresh_sandbox_terrain_mesh, terrain_edge_skirt_mesh,
+        terrain_mesh, SandboxTerrain, SandboxTerrainKind, TerrainMeshDirty,
+    },
     AttachMode,
 };
 
@@ -64,6 +69,7 @@ fn main() {
     app.insert_resource(DayNightCycle::default())
         .insert_resource(CameraRig::default())
         .insert_resource(attach_mode)
+        .init_resource::<TerrainMeshDirty>()
         .add_plugins(
             DefaultPlugins
                 .set(bevy::asset::AssetPlugin {
@@ -118,18 +124,29 @@ fn main() {
         .add_plugins(civ_bevy_ref::minimap::MinimapPlugin)
         .init_resource::<civ_bevy_ref::game_ui::GameUiSnapshot>()
         .add_systems(Startup, setup_atmosphere)
+        .add_systems(Startup, setup_camera)
+        // Rebuild sandbox terrain from the active NewWorldDraft when world generation starts.
+        // This ensures the 3D world matches the preview minimap/settings and provides a
+        // LocalTerrainReady marker for the WorldGen -> Playing readiness gate.
         .add_systems(
-            Startup,
-            (
-                setup_camera,
-                setup_sandbox_terrain.run_if(in_sandbox_attach_mode),
-                spawn_decorations.run_if(in_sandbox_attach_mode),
-            )
-                .chain(),
+            OnEnter(AppState::WorldGen),
+            rebuild_sandbox_world.run_if(in_sandbox_attach_mode),
         )
+        .add_systems(Update, (attach_camera_atmosphere, camera_input))
+        // The title screen covers the viewport with `title-bg.png`. Running the
+        // animated world systems behind it costs ~2 FPS on the main menu, so
+        // gate them on Playing. Paused keeps the last rendered frame, which the
+        // blur/glass panels read correctly.
         .add_systems(
             Update,
-            (attach_camera_atmosphere, camera_input, update_camera, animate_water, update_lighting, animate_foliage_wind),
+            (
+                update_camera,
+                animate_water,
+                update_lighting,
+                animate_foliage_wind,
+                refresh_sandbox_terrain_mesh,
+            )
+                .run_if(in_state(AppState::Playing)),
         );
     #[cfg(feature = "egui")]
     {
@@ -181,6 +198,11 @@ fn main() {
     // the voxel world; bevy-only, gated systems handle egui/voxel internally.
     #[cfg(feature = "bevy")]
     app.add_plugins(civ_bevy_ref::disaster_tools::DisasterToolsPlugin);
+
+    // Two-tier hydrology: ploppable WaterSource/WaterSink emitters + terraform-only
+    // catchment/equilibrium heatmap (gizmos + small HUD readout).
+    #[cfg(all(feature = "bevy", feature = "egui"))]
+    app.add_plugins(civ_bevy_ref::hydrology_overlay::HydrologyOverlayPlugin);
 
     // Material brush palette + voxel paint (Powder-Toy-style); bevy+egui.
     #[cfg(feature = "egui")]
@@ -383,37 +405,45 @@ fn setup_camera(mut commands: Commands) {
         // mixed sandbox scene is first populated. Keep normal rendering and
         // preprocessing, but issue direct draws for the standalone camera.
         NoIndirectDrawing,
+        horizon_distance_fog_component(),
         Transform::from_xyz(0.0, 90.0, 150.0).looking_at(Vec3::new(0.0, 12.0, 0.0), Vec3::Y),
     ));
 }
 
-#[cfg(feature = "pbr-textures")]
-fn setup_sandbox_terrain(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    biome_materials: Res<civ_bevy_ref::materials::BiomeMaterials>,
-) {
-    let terrain = terrain_mesh();
-    let centre_h = terrain_height(WORLD_SIZE * 0.5, WORLD_SIZE * 0.5);
-    let biome = civ_bevy_ref::terrain::pbr_biome_at_height(centre_h);
-    commands.spawn((
-        Mesh3d(meshes.add(terrain)),
-        civ_bevy_ref::menus::LocalTerrainReady,
-        MeshMaterial3d(biome_materials.handle(biome).clone()),
-        Transform::from_xyz(0.0, 0.0, 0.0),
-    ));
-
-    spawn_sandbox_water(&mut commands, &mut meshes, &mut materials);
+fn horizon_distance_fog_component() -> bevy::pbr::DistanceFog {
+    civ_bevy_ref::atmosphere::horizon_distance_fog()
 }
 
-#[cfg(not(feature = "pbr-textures"))]
-fn setup_sandbox_terrain(
+fn rebuild_sandbox_world(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    draft: Res<civ_bevy_ref::new_world_ui::NewWorldDraft>,
+    old_terrain: Query<Entity, With<SandboxTerrain>>,
+    old_decor: Query<Entity, With<SandboxDecoration>>,
+    old_water: Query<Entity, With<WaterSurface>>,
 ) {
+    for e in &old_terrain {
+        commands.entity(e).despawn();
+    }
+    for e in &old_decor {
+        commands.entity(e).despawn();
+    }
+    for e in &old_water {
+        commands.entity(e).despawn();
+    }
+
+    let field = civ_voxel::terrain_gen::generate_world_field(
+        &draft.spec,
+        draft.spec.world_size.grid_res(),
+        None,
+        |_, _, _| {},
+    );
+    install_generated_field(&field);
+    let world_size = active_world_size();
+    let water_level = active_water_level();
+
     let terrain = terrain_mesh();
     let terrain_mat = civ_bevy_ref::pbr_materials::procedural_pom_material(
         &mut images,
@@ -421,38 +451,81 @@ fn setup_sandbox_terrain(
         civ_bevy_ref::pbr_materials::ProceduralSurfaceKind::Terrain,
     );
     commands.spawn((
+        SandboxTerrain(SandboxTerrainKind::Surface),
         Mesh3d(meshes.add(terrain)),
         civ_bevy_ref::menus::LocalTerrainReady,
         MeshMaterial3d(terrain_mat),
         Transform::from_xyz(0.0, 0.0, 0.0),
     ));
 
-    // Flat dark bedrock underside with emissive lava veins.
-    let bedrock_mat = civ_bevy_ref::terrain::bedrock_underside_material(&mut images, &mut materials);
+    // Watertight side skirts down to bedrock y=-4.0 (no boundary gaps).
     commands.spawn((
-        Mesh3d(meshes.add(civ_bevy_ref::terrain::bedrock_underside_mesh())),
+        SandboxTerrain(SandboxTerrainKind::Skirt),
+        Mesh3d(meshes.add(terrain_edge_skirt_mesh())),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.28, 0.24, 0.20),
+            perceptual_roughness: 0.96,
+            ..default()
+        })),
+        Transform::IDENTITY,
+    ));
+
+    // Flat dark bedrock underside with glowing emissive lava veins.
+    let bedrock_mat =
+        civ_bevy_ref::terrain::bedrock_underside_material(&mut images, &mut materials);
+    commands.spawn((
+        SandboxTerrain(SandboxTerrainKind::Bedrock),
+        Mesh3d(meshes.add(bedrock_underside_mesh_for_size(world_size))),
         MeshMaterial3d(bedrock_mat),
         Transform::IDENTITY,
     ));
 
-    spawn_sandbox_water(&mut commands, &mut meshes, &mut materials);
+    spawn_sandbox_water(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        world_size,
+        water_level,
+    );
+    spawn_decorations_for_active_field(&mut commands, &mut meshes, &mut images, &mut materials);
 }
 
 fn spawn_sandbox_water(
     commands: &mut Commands,
     meshes: &mut ResMut<Assets<Mesh>>,
     materials: &mut ResMut<Assets<StandardMaterial>>,
+    world_size: f32,
+    water_level: f32,
 ) {
-    let water_size = WORLD_SIZE * 1.05;
+    // Inner playable-area water (matches terrain bounds).
     commands.spawn((
-        Mesh3d(meshes.add(Cuboid::new(water_size, 0.2, water_size))),
+        SandboxTerrain(SandboxTerrainKind::Water),
+        Mesh3d(meshes.add(Cuboid::new(world_size, 0.2, world_size))),
         MeshMaterial3d(materials.add(StandardMaterial {
             base_color: Color::srgba(0.12, 0.35, 0.62, 0.55),
             alpha_mode: AlphaMode::Blend,
             perceptual_roughness: 0.2,
             ..default()
         })),
-        Transform::from_xyz(0.0, -0.1, 0.0),
+        // Exact bounds; slightly below sea level to avoid z-fighting or gaps.
+        Transform::from_xyz(0.0, water_level - 0.12, 0.0),
         WaterSurface,
+    ));
+
+    // Infinite-feeling outer ocean horizon: extends far beyond the map so the
+    // world never reads as a floating square island cut off against void.
+    let horizon = (world_size * 8.0).max(world_size + 2000.0);
+    commands.spawn((
+        SandboxTerrain(SandboxTerrainKind::Water),
+        Mesh3d(meshes.add(Cuboid::new(horizon, 0.18, horizon))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgba(0.07, 0.24, 0.52, 0.92),
+            perceptual_roughness: 0.06,
+            reflectance: 0.7,
+            metallic: 0.0,
+            ..default()
+        })),
+        // Slightly lower than inner water to avoid z-fighting at the seam.
+        Transform::from_xyz(0.0, water_level - 0.22, 0.0),
     ));
 }

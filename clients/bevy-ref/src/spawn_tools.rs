@@ -9,17 +9,17 @@ use bevy::math::primitives::Circle;
 use bevy::prelude::*;
 
 #[cfg(feature = "models")]
-use crate::gltf_models::{ModelOrPrimitive, actor_scene, building_scene};
+use crate::gltf_models::{actor_scene, building_scene, ModelOrPrimitive};
 use crate::live_ground::ChunkVoxelCache;
 use crate::live_stream::{LiveBridge, LiveStreamScene, ServerBridge};
 use crate::minimap::MinimapCamera;
 #[cfg(feature = "egui")]
-use crate::settings_ui::ACTION_SELECT_OR_PICK;
-#[cfg(feature = "egui")]
 pub(crate) use crate::settings_ui::GameSettings;
 #[cfg(feature = "egui")]
 pub(crate) use crate::settings_ui::KeyBinding;
-use crate::terrain::{WORLD_SIZE, terrain_height};
+#[cfg(feature = "egui")]
+use crate::settings_ui::ACTION_SELECT_OR_PICK;
+use crate::terrain::{active_water_level, active_world_size, terrain_height, WORLD_SIZE};
 #[cfg(feature = "voxel")]
 use crate::voxel_sim::VoxelSimState;
 use crate::ws_client::RpcTicket;
@@ -492,11 +492,19 @@ impl Plugin for SpawnToolsPlugin {
                 update_cursor_marker,
                 update_ghost_preview,
                 handle_spawn_tool_clicks,
+                update_road_draft,
                 resolve_selection_and_destruction,
                 apply_cursor_marker_visuals,
                 apply_ghost_preview_visuals,
             )
                 .chain(),
+        );
+        #[cfg(feature = "egui")]
+        app.add_systems(
+            Update,
+            draw_tool_cursor_gizmo
+                .after(update_cursor_marker)
+                .run_if(in_state(crate::menus::AppState::Playing)),
         );
     }
 }
@@ -510,7 +518,13 @@ fn update_pointer_over_ui(
         over_ui.0 = false;
         return;
     };
-    over_ui.0 = ctx.wants_pointer_input() || ctx.is_pointer_over_area();
+    let blocking_layer = ctx
+        .pointer_interact_pos()
+        .or_else(|| ctx.pointer_hover_pos())
+        .and_then(|pos| ctx.layer_id_at(pos))
+        .is_some_and(|layer| layer.order != bevy_egui::egui::Order::Background);
+    over_ui.0 = ctx.is_using_pointer()
+        || (blocking_layer && (ctx.wants_pointer_input() || ctx.is_pointer_over_area()));
 }
 
 #[derive(Component)]
@@ -885,16 +899,23 @@ fn handle_spawn_tool_clicks(
     active: Res<ActiveTool>,
     mut building_kind: ResMut<BuildingSpawnKind>,
     marker: Res<CursorMarker>,
-    mut spawn_civilian: MessageWriter<SpawnCivilianRequest>,
-    mut spawn_building: MessageWriter<SpawnBuildingRequest>,
-    mut select_entity: MessageWriter<SelectEntityRequest>,
-    mut destroy_entity: MessageWriter<DestroyEntityRequest>,
+    tool_writers: (
+        MessageWriter<SpawnCivilianRequest>,
+        MessageWriter<SpawnBuildingRequest>,
+        MessageWriter<SelectEntityRequest>,
+        MessageWriter<DestroyEntityRequest>,
+    ),
     bridge: Option<Res<ServerBridge>>,
     live: Option<Res<LiveBridge>>,
     mut pending: PendingToolRequests,
     mode: Option<Res<crate::AttachMode>>,
     #[cfg(feature = "egui")] brush: Option<Res<crate::material_brush_ui::SelectedMaterial>>,
+    mut commands: Commands,
+    mut meshes: Option<ResMut<Assets<Mesh>>>,
+    mut materials: Option<ResMut<Assets<StandardMaterial>>>,
 ) {
+    let (mut spawn_civilian, mut spawn_building, mut select_entity, mut destroy_entity) =
+        tool_writers;
     for event in mouse_wheel.read() {
         if active.tool != SpawnTool::SpawnBuilding {
             continue;
@@ -914,7 +935,7 @@ fn handle_spawn_tool_clicks(
 
     let select_pressed =
         select_action_binding(settings.as_deref()).is_just_pressed(&keys, &buttons);
-    if !select_pressed || crate::camera::camera_gesture_owned() {
+    if !select_pressed {
         return;
     }
     let Some(position) = marker.position else {
@@ -1049,30 +1070,12 @@ fn handle_spawn_tool_clicks(
             } else {
                 spawn_building.write(SpawnBuildingRequest {
                     position,
-                    kind: BuildingSpawnKind::CityCenter, // Existing standalone structure behavior.
+                    kind: *building_kind,
                 });
             }
         }
-        // Road tools start a drag-to-draw stroke.
-        SpawnTool::Road | SpawnTool::Trail | SpawnTool::Highway | SpawnTool::Bridge => {
-            // Road/Trail/Highway/Bridge are drag-to-draw tools.
-            // The first click starts the RoadDraft; subsequent movement
-            // adds points; mouse-up fires PlaceRoadRequest.
-            // For single-click: send a short segment at the click point.
-            if let Some(ref bridge) = bridge {
-                bridge.send_rpc(
-                    "sim.command",
-                    serde_json::json!({
-                        "action": "road",
-                        "kind": format!("{:?}", active.tool).to_lowercase(),
-                        "points": [
-                            {"x": position.x, "z": position.z},
-                            {"x": position.x + 5.0, "z": position.z + 5.0}
-                        ],
-                    }),
-                );
-            }
-        }
+        // Road tools: drag-to-draw handled by `update_road_draft`.
+        SpawnTool::Road | SpawnTool::Trail | SpawnTool::Highway | SpawnTool::Bridge => {}
         SpawnTool::Vehicle => {
             // Vehicle placement
             if let Some(ref bridge) = bridge {
@@ -1086,10 +1089,206 @@ fn handle_spawn_tool_clicks(
                         "z": position.z,
                     }),
                 );
+            } else if bridge.is_none() && live.is_none() {
+                let (Some(meshes), Some(materials)) = (meshes.as_deref_mut(), materials.as_deref_mut())
+                else {
+                    return;
+                };
+                let half = WORLD_SIZE * 0.5;
+                let mut seated = position;
+                seated.y = terrain_height(seated.x + half, seated.z + half);
+                spawn_standalone_vehicle(&mut commands, meshes, materials, seated);
             }
         }
     }
 }
+
+fn spawn_standalone_road_segment(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    tool: SpawnTool,
+    start: Vec3,
+    end: Vec3,
+) {
+    let delta = end - start;
+    let length = delta.length().max(0.1);
+    let mid = (start + end) * 0.5;
+    let yaw = delta.x.atan2(delta.z);
+    let (width, thickness, color) = match tool {
+        SpawnTool::Trail => (1.4, 0.15, Color::srgb(0.55, 0.45, 0.30)),
+        SpawnTool::Highway => (4.2, 0.25, Color::srgb(0.22, 0.22, 0.24)),
+        SpawnTool::Bridge => (3.2, 0.45, Color::srgb(0.45, 0.36, 0.28)),
+        _ => (2.4, 0.2, Color::srgb(0.35, 0.33, 0.31)),
+    };
+    let y = mid.y + thickness * 0.5 + 0.05;
+    commands.spawn((
+        Mesh3d(meshes.add(Cuboid::new(width, thickness, length))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: color,
+            perceptual_roughness: 0.9,
+            metallic: 0.02,
+            ..default()
+        })),
+        Transform::from_xyz(mid.x, y, mid.z).with_rotation(Quat::from_rotation_y(yaw)),
+        Name::new(format!("Standalone{:?}", tool)),
+    ));
+}
+
+fn spawn_standalone_vehicle(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    position: Vec3,
+) {
+    let body_y = position.y + 0.6;
+    commands.spawn((
+        Mesh3d(meshes.add(Cuboid::new(1.8, 0.8, 3.2))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.72, 0.22, 0.18),
+            perceptual_roughness: 0.45,
+            metallic: 0.25,
+            ..default()
+        })),
+        Transform::from_xyz(position.x, body_y, position.z),
+        Name::new("StandaloneVehicle"),
+    ));
+    commands.spawn((
+        Mesh3d(meshes.add(Cuboid::new(1.4, 0.6, 1.2))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.85, 0.86, 0.9),
+            perceptual_roughness: 0.2,
+            metallic: 0.1,
+            ..default()
+        })),
+        Transform::from_xyz(position.x, body_y + 0.65, position.z - 0.2),
+        Name::new("StandaloneVehicleCab"),
+    ));
+}
+
+fn update_road_draft(
+    buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    settings: Option<Res<GameSettings>>,
+    active: Res<ActiveTool>,
+    marker: Res<CursorMarker>,
+    over_ui: Res<PointerOverUi>,
+    bridge: Option<Res<ServerBridge>>,
+    live: Option<Res<LiveBridge>>,
+    mode: Option<Res<crate::AttachMode>>,
+    mut draft: ResMut<RoadDraft>,
+    mut commands: Commands,
+    mut meshes: Option<ResMut<Assets<Mesh>>>,
+    mut materials: Option<ResMut<Assets<StandardMaterial>>>,
+) {
+    let is_road_tool = matches!(
+        active.tool,
+        SpawnTool::Road | SpawnTool::Trail | SpawnTool::Highway | SpawnTool::Bridge
+    );
+    if !is_road_tool {
+        draft.points.clear();
+        draft.tool = None;
+        return;
+    }
+
+    let pressed = select_action_binding(settings.as_deref()).is_pressed(&keys, &buttons);
+    let just_pressed =
+        select_action_binding(settings.as_deref()).is_just_pressed(&keys, &buttons);
+
+    // Server-attached mode: preserve click-to-place short segment behavior.
+    if server_tools_active(mode.as_deref(), bridge.is_some() || live.is_some()) {
+        draft.points.clear();
+        draft.tool = None;
+        if just_pressed && !over_ui.0 {
+            if let Some(point) = marker.position {
+                if let Some(ref bridge) = bridge {
+                    bridge.send_rpc(
+                        "sim.command",
+                        serde_json::json!({
+                            "action": "road",
+                            "kind": format!("{:?}", active.tool).to_lowercase(),
+                            "points": [
+                                {"x": point.x, "z": point.z},
+                                {"x": point.x + 5.0, "z": point.z + 5.0}
+                            ],
+                        }),
+                    );
+                }
+            }
+        }
+        return;
+    }
+
+    let (Some(mut meshes), Some(mut materials)) = (meshes, materials) else {
+        return;
+    };
+
+    if !pressed {
+        // Finalize on release edge: draft has points means we were dragging.
+        if !draft.points.is_empty() {
+            if draft.points.len() == 1 {
+                let start = draft.points[0];
+                let mut end = start + Vec3::new(5.0, 0.0, 5.0);
+                let half = WORLD_SIZE * 0.5;
+                end.y = terrain_height(end.x + half, end.z + half) + 0.05;
+                spawn_standalone_road_segment(
+                    &mut commands,
+                    &mut meshes,
+                    &mut materials,
+                    active.tool,
+                    start,
+                    end,
+                );
+            }
+            draft.points.clear();
+            draft.tool = None;
+        }
+        return;
+    }
+
+    // Pressed.
+    if over_ui.0 {
+        return;
+    }
+    let Some(mut point) = marker.position else {
+        return;
+    };
+    let half = WORLD_SIZE * 0.5;
+    point.y = terrain_height(point.x + half, point.z + half) + 0.05;
+
+    if just_pressed || draft.tool != Some(active.tool) || draft.points.is_empty() {
+        draft.points.clear();
+        draft.points.push(point);
+        draft.tool = Some(active.tool);
+        return;
+    }
+
+    if let Some(last) = draft.points.last().copied() {
+        let dist = last.distance(point);
+        if dist >= 2.0 {
+            let steps = ((dist / 2.0).ceil() as usize).clamp(1, 64);
+            let mut prev = last;
+            for i in 1..=steps {
+                let t = i as f32 / steps as f32;
+                let mut p = last.lerp(point, t);
+                p.y = terrain_height(p.x + half, p.z + half) + 0.05;
+                if p.distance(prev) >= 0.5 {
+                    spawn_standalone_road_segment(
+                        &mut commands,
+                        &mut meshes,
+                        &mut materials,
+                        active.tool,
+                        prev,
+                        p,
+                    );
+                    draft.points.push(p);
+                    prev = p;
+                }
+            }
+        }
+    }
+}
+
 
 fn resolve_selection_and_destruction(
     mut commands: Commands,
@@ -1112,16 +1311,53 @@ fn resolve_selection_and_destruction(
     }
 }
 
+#[cfg(feature = "egui")]
+fn cursor_radius_for_tool(
+    active: SpawnTool,
+    brush: Option<&crate::terraform_brush::BrushSettings>,
+    mat: Option<&crate::material_brush_ui::SelectedMaterial>,
+) -> f32 {
+    match active {
+        SpawnTool::Terraform => brush.map(|b| b.radius).unwrap_or(18.0),
+        SpawnTool::PaintMaterial => mat.map(|m| m.clamped_size() * 2.0).unwrap_or(6.0),
+        SpawnTool::Destroy => 6.0,
+        SpawnTool::Road | SpawnTool::Trail | SpawnTool::Highway | SpawnTool::Bridge => 4.5,
+        SpawnTool::Select
+        | SpawnTool::SpawnCivilian
+        | SpawnTool::SpawnBuilding
+        | SpawnTool::House
+        | SpawnTool::Farm
+        | SpawnTool::Workshop
+        | SpawnTool::Market
+        | SpawnTool::Wall
+        | SpawnTool::Vehicle
+        | SpawnTool::Weather => 4.5,
+    }
+}
+
+#[cfg(not(feature = "egui"))]
+fn cursor_radius_for_tool(_active: SpawnTool) -> f32 {
+    4.5
+}
+
 fn apply_cursor_marker_visuals(
     marker: Res<CursorMarker>,
+    active: Res<ActiveTool>,
+    #[cfg(feature = "egui")] brush: Option<Res<crate::terraform_brush::BrushSettings>>,
+    #[cfg(feature = "egui")] mat: Option<Res<crate::material_brush_ui::SelectedMaterial>>,
     mut query: Query<(&mut Transform, &mut Visibility), With<SpawnCursorMarker>>,
 ) {
     let Ok((mut transform, mut visibility)) = query.single_mut() else {
         return;
     };
     if let Some(position) = marker.position {
-        transform.translation = position + Vec3::Y * 0.05;
-        transform.scale = Vec3::splat(1.0);
+        #[cfg(feature = "egui")]
+        let radius = cursor_radius_for_tool(active.tool, brush.as_deref(), mat.as_deref());
+        #[cfg(not(feature = "egui"))]
+        let radius = cursor_radius_for_tool(active.tool);
+        let scale = (radius / 1.6).clamp(0.75, 80.0);
+        transform.translation = position + Vec3::Y * 0.08;
+        transform.scale = Vec3::new(scale, 1.0, scale);
         *visibility = if marker.visible {
             Visibility::Visible
         } else {
@@ -1130,6 +1366,51 @@ fn apply_cursor_marker_visuals(
     } else {
         *visibility = Visibility::Hidden;
     }
+}
+
+#[cfg(feature = "egui")]
+fn disaster_radius_for_subtool(sub: Option<&crate::tool_categories::ActiveSubTool>) -> Option<f32> {
+    let kind = sub
+        .map(|s| s.current)
+        .and_then(crate::disaster_tools::DisasterKind::from_subtool)?;
+    if kind.edits_world() {
+        Some(kind.radius())
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "egui")]
+fn draw_tool_cursor_gizmo(
+    mut gizmos: Gizmos,
+    marker: Res<CursorMarker>,
+    active: Res<ActiveTool>,
+    brush: Option<Res<crate::terraform_brush::BrushSettings>>,
+    mat: Option<Res<crate::material_brush_ui::SelectedMaterial>>,
+    sub: Option<Res<crate::tool_categories::ActiveSubTool>>,
+) {
+    let Some(pos) = marker.position else {
+        return;
+    };
+    if !marker.visible {
+        return;
+    }
+    let radius = disaster_radius_for_subtool(sub.as_deref()).unwrap_or(match active.tool {
+        SpawnTool::Terraform => brush.as_deref().map(|b| b.radius).unwrap_or(18.0),
+        SpawnTool::PaintMaterial => mat.as_deref().map(|m| m.clamped_size() * 2.0).unwrap_or(6.0),
+        _ => cursor_radius_for_tool(active.tool, brush.as_deref(), mat.as_deref()),
+    });
+    let y = pos + Vec3::Y * 0.45;
+    let color = Color::srgb(1.0, 0.95, 0.25);
+    let inner_color = Color::srgb(0.2, 1.0, 0.95);
+    let rot = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    let isometry = bevy::math::Isometry3d::new(y, rot);
+    gizmos.circle(isometry, radius.max(0.75), color);
+    gizmos.circle(isometry, (radius * 0.55).max(0.45), inner_color);
+    let arm = (radius * 0.35).clamp(0.8, 10.0);
+    gizmos.line(y + Vec3::new(-arm, 0.0, 0.0), y + Vec3::new(arm, 0.0, 0.0), color);
+    gizmos.line(y + Vec3::new(0.0, 0.0, -arm), y + Vec3::new(0.0, 0.0, arm), color);
+    gizmos.line(y, y + Vec3::Y * (radius * 0.25).clamp(0.8, 8.0), inner_color);
 }
 
 /// Derive the ghost-preview state from the current tool + cursor marker.
@@ -1218,48 +1499,76 @@ fn raycast_to_terrain(origin: Vec3, direction: Vec3) -> Option<Vec3> {
         return None;
     }
 
-    let bounds = WORLD_SIZE * 0.5;
-    let max_distance = 1_000.0;
+    let bounds = active_world_size() * 0.5;
+    let max_distance = (active_world_size() * 4.0).max(2500.0);
     let step = 1.0_f32;
     let mut t = 0.0_f32;
     let mut prev_point = origin;
-    let mut prev_err = terrain_error(prev_point);
+    let mut prev_err = terrain_error(prev_point, bounds);
+    let water_y = active_water_level();
+    let mut water_hit: Option<Vec3> = None;
 
     while t <= max_distance {
         let point = origin + dir * t;
-        if point.x.abs() > bounds || point.z.abs() > bounds {
+        let inside = point.x.abs() <= bounds && point.z.abs() <= bounds;
+        if !inside {
             prev_point = point;
-            prev_err = terrain_error(point);
+            prev_err = terrain_error(point, bounds);
             t += step;
             continue;
         }
 
-        let err = terrain_error(point);
+        let err = terrain_error(point, bounds);
         // Detect crossing from at/above the surface (prev_err <= 0) into the
-        // terrain (err > 0). This is the entry point for a downward ray (e.g. a
-        // spawn/placement raycast). The previous inverted condition only caught
-        // upward rays exiting the terrain, so downward rays never registered.
+        // terrain (err > 0). This is the entry point for a downward ray.
         if err > 0.0 && prev_err <= 0.0 {
-            return Some(refine_terrain_hit(prev_point, point));
+            return Some(refine_terrain_hit(prev_point, point, bounds));
         }
+
+        // Water fallback: when the ray crosses the active water surface inside
+        // bounds while above terrain, keep the first such intersection unless a
+        // real terrain hit occurs first.
+        if water_hit.is_none() {
+            let crossed_water =
+                (prev_point.y >= water_y && point.y <= water_y)
+                    || (prev_point.y <= water_y && point.y >= water_y);
+            if crossed_water {
+                let denom = point.y - prev_point.y;
+                let frac = if denom.abs() < f32::EPSILON {
+                    0.0
+                } else {
+                    ((water_y - prev_point.y) / denom).clamp(0.0, 1.0)
+                };
+                let hit = prev_point + (point - prev_point) * frac;
+                if hit.x.abs() <= bounds && hit.z.abs() <= bounds {
+                    let terrain_y = terrain_height(hit.x + bounds, hit.z + bounds);
+                    if hit.y + 0.001 >= terrain_y {
+                        let mut surface = hit;
+                        surface.y = water_y;
+                        water_hit = Some(surface);
+                    }
+                }
+            }
+        }
+
         prev_point = point;
         prev_err = err;
         t += step;
     }
 
-    None
+    water_hit
 }
 
-fn terrain_error(point: Vec3) -> f32 {
-    terrain_height(point.x + WORLD_SIZE * 0.5, point.z + WORLD_SIZE * 0.5) - point.y
+fn terrain_error(point: Vec3, bounds: f32) -> f32 {
+    terrain_height(point.x + bounds, point.z + bounds) - point.y
 }
 
-fn refine_terrain_hit(start: Vec3, end: Vec3) -> Vec3 {
+fn refine_terrain_hit(start: Vec3, end: Vec3, bounds: f32) -> Vec3 {
     let mut a = start;
     let mut b = end;
     for _ in 0..12 {
         let mid = (a + b) * 0.5;
-        if terrain_error(mid) > 0.0 {
+        if terrain_error(mid, bounds) > 0.0 {
             a = mid;
         } else {
             b = mid;
@@ -1267,7 +1576,7 @@ fn refine_terrain_hit(start: Vec3, end: Vec3) -> Vec3 {
     }
 
     let mut hit = (a + b) * 0.5;
-    hit.y = terrain_height(hit.x + WORLD_SIZE * 0.5, hit.z + WORLD_SIZE * 0.5);
+    hit.y = terrain_height(hit.x + bounds, hit.z + bounds);
     hit
 }
 
@@ -1434,13 +1743,11 @@ mod tests {
         assert!(success.contains("awaiting a world update"));
         assert!(!success.contains("resume if paused"));
         assert!(!success.contains("airport"));
-        assert!(
-            building_placement_feedback(
-                BuildingSpawnKind::CityCenter,
-                Err("Forbidden: operator required".into())
-            )
-            .contains("Forbidden")
-        );
+        assert!(building_placement_feedback(
+            BuildingSpawnKind::CityCenter,
+            Err("Forbidden: operator required".into())
+        )
+        .contains("Forbidden"));
     }
 
     #[cfg(feature = "egui")]
@@ -1547,13 +1854,12 @@ mod tests {
             serde_json::from_str(&requests.try_recv().expect("terraform request")).unwrap();
         let id = request["id"].as_u64().expect("request ticket id");
         assert_eq!(request["method"], "sim.terraform_extent");
-        assert!(
-            app.world()
-                .resource::<crate::event_feed::EventFeed>()
-                .events
-                .iter()
-                .any(|event| event.text.contains(&format!("terraform rpc #{id} sent")))
-        );
+        assert!(app
+            .world()
+            .resource::<crate::event_feed::EventFeed>()
+            .events
+            .iter()
+            .any(|event| event.text.contains(&format!("terraform rpc #{id} sent"))));
 
         app.world()
             .resource::<LiveBridge>()
@@ -1571,19 +1877,17 @@ mod tests {
             .client
             .test_complete_rpc(id, Ok(serde_json::json!({ "ok": true, "writes": 49 })));
         app.update();
-        assert!(
-            app.world()
-                .resource::<PendingTerrainStamps>()
-                .tickets
-                .is_empty()
-        );
-        assert!(
-            app.world()
-                .resource::<crate::event_feed::EventFeed>()
-                .events
-                .iter()
-                .any(|event| event.text == "Server applied terrain disk: 49 voxel writes")
-        );
+        assert!(app
+            .world()
+            .resource::<PendingTerrainStamps>()
+            .tickets
+            .is_empty());
+        assert!(app
+            .world()
+            .resource::<crate::event_feed::EventFeed>()
+            .events
+            .iter()
+            .any(|event| event.text == "Server applied terrain disk: 49 voxel writes"));
     }
 
     #[cfg(feature = "egui")]
@@ -1605,13 +1909,12 @@ mod tests {
                 .len(),
             0
         );
-        assert!(
-            !app.world()
-                .resource::<crate::event_feed::EventFeed>()
-                .events
-                .iter()
-                .any(|event| event.text.contains("Server created"))
-        );
+        assert!(!app
+            .world()
+            .resource::<crate::event_feed::EventFeed>()
+            .events
+            .iter()
+            .any(|event| event.text.contains("Server created")));
         let id = request["id"].as_u64().unwrap();
         app.world()
             .resource::<LiveBridge>()
@@ -1636,19 +1939,17 @@ mod tests {
                 Ok(serde_json::json!({"accepted":true,"ok":true,"kind":"airport","entity_id":7})),
             );
         app.update();
-        assert!(
-            app.world()
-                .resource::<PendingBuildingPlacements>()
-                .tickets
-                .is_empty()
-        );
-        assert!(
-            app.world()
-                .resource::<crate::event_feed::EventFeed>()
-                .events
-                .iter()
-                .any(|event| event.text.contains("Server created City Center"))
-        );
+        assert!(app
+            .world()
+            .resource::<PendingBuildingPlacements>()
+            .tickets
+            .is_empty());
+        assert!(app
+            .world()
+            .resource::<crate::event_feed::EventFeed>()
+            .events
+            .iter()
+            .any(|event| event.text.contains("Server created City Center")));
         assert!(requests.try_recv().is_err());
     }
 
@@ -1666,20 +1967,18 @@ mod tests {
         assert!(legacy.try_recv().is_err());
         let feed = app.world().resource::<crate::event_feed::EventFeed>();
         assert_eq!(feed.events.len(), 1);
-        assert!(
-            feed.events
-                .front()
-                .unwrap()
-                .text
-                .contains("SpawnBuilding not sent")
-        );
-        assert!(
-            feed.events
-                .front()
-                .unwrap()
-                .text
-                .contains("streamed terrain cache is empty (0 chunks)")
-        );
+        assert!(feed
+            .events
+            .front()
+            .unwrap()
+            .text
+            .contains("SpawnBuilding not sent"));
+        assert!(feed
+            .events
+            .front()
+            .unwrap()
+            .text
+            .contains("streamed terrain cache is empty (0 chunks)"));
 
         app.world_mut()
             .resource_mut::<ButtonInput<MouseButton>>()
@@ -1730,20 +2029,18 @@ mod tests {
             .tickets[0]
             .2 = std::time::Instant::now() - std::time::Duration::from_secs(11);
         app.update();
-        assert!(
-            app.world()
-                .resource::<PendingBuildingPlacements>()
-                .tickets
-                .is_empty()
-        );
+        assert!(app
+            .world()
+            .resource::<PendingBuildingPlacements>()
+            .tickets
+            .is_empty());
         assert!(requests.try_recv().is_err());
-        assert!(
-            app.world()
-                .resource::<crate::event_feed::EventFeed>()
-                .events
-                .iter()
-                .any(|event| event.text.contains("result is unknown"))
-        );
+        assert!(app
+            .world()
+            .resource::<crate::event_feed::EventFeed>()
+            .events
+            .iter()
+            .any(|event| event.text.contains("result is unknown")));
     }
 
     #[cfg(feature = "egui")]
@@ -1760,13 +2057,12 @@ mod tests {
                 .len(),
             0
         );
-        assert!(
-            app.world()
-                .resource::<crate::event_feed::EventFeed>()
-                .events
-                .iter()
-                .any(|event| event.text.contains("connection unavailable"))
-        );
+        assert!(app
+            .world()
+            .resource::<crate::event_feed::EventFeed>()
+            .events
+            .iter()
+            .any(|event| event.text.contains("connection unavailable")));
 
         let (mut app, requests, _) = building_test_app(crate::AttachMode::Server);
         app.update();
@@ -1783,28 +2079,25 @@ mod tests {
                 Err("Forbidden: operator required".to_string()),
             );
         app.update();
-        assert!(
-            app.world()
-                .resource::<PendingBuildingPlacements>()
-                .tickets
-                .is_empty()
-        );
-        assert!(
-            app.world()
-                .resource::<crate::event_feed::EventFeed>()
-                .events
-                .iter()
-                .any(|event| event
-                    .text
-                    .contains("City Center placement failed: Forbidden"))
-        );
-        assert!(
-            !app.world()
-                .resource::<crate::event_feed::EventFeed>()
-                .events
-                .iter()
-                .any(|event| event.text.contains("Server created"))
-        );
+        assert!(app
+            .world()
+            .resource::<PendingBuildingPlacements>()
+            .tickets
+            .is_empty());
+        assert!(app
+            .world()
+            .resource::<crate::event_feed::EventFeed>()
+            .events
+            .iter()
+            .any(|event| event
+                .text
+                .contains("City Center placement failed: Forbidden")));
+        assert!(!app
+            .world()
+            .resource::<crate::event_feed::EventFeed>()
+            .events
+            .iter()
+            .any(|event| event.text.contains("Server created")));
     }
 
     #[test]

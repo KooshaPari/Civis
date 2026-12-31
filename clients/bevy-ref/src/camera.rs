@@ -74,6 +74,29 @@ fn egui_capture_state(egui_contexts: &mut Query<&mut bevy_egui::EguiContext>) ->
     (wants_pointer, wants_keyboard)
 }
 
+/// Pure orbit-gesture policy shared by camera shells.
+///
+/// World camera orbit is a Right-drag or Alt+Left / Alt+Middle drag. A plain
+/// left click always belongs to tools (select, spawn, terraform, paint), so it
+/// must never be consumed as camera motion. `rotate_binding` is the configured
+/// Rotate Camera binding; non-left bindings are honoured as-is (including Key).
+#[cfg(feature = "egui")]
+#[must_use]
+pub fn orbit_gesture(
+    rotate_binding: KeyBinding,
+    keys: &ButtonInput<KeyCode>,
+    mouse: &ButtonInput<MouseButton>,
+) -> bool {
+    match rotate_binding {
+        KeyBinding::Mouse(MouseButton::Left) => {
+            let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+            alt
+                && (mouse.pressed(MouseButton::Left) || mouse.pressed(MouseButton::Middle))
+        }
+        other => other.is_pressed(keys, mouse),
+    }
+}
+
 #[cfg(feature = "egui")]
 pub fn camera_input(
     time: Res<Time>,
@@ -115,12 +138,15 @@ pub fn camera_input(
         lower: binding_pressed(ACTION_CAMERA_LOWER, KeyCode::KeyF),
         orbit_left: binding_pressed(ACTION_CAMERA_ORBIT_LEFT, KeyCode::KeyQ),
         orbit_right: binding_pressed(ACTION_CAMERA_ORBIT_RIGHT, KeyCode::KeyE),
-        rotate: settings
-            .as_ref()
-            .and_then(|s| s.key_for(ACTION_CAMERA_ROTATE))
-            .unwrap_or(KeyBinding::Mouse(MouseButton::Right))
-            .is_pressed(&keys, &mouse_buttons),
-        zoom_in: binding_just_pressed(ACTION_CAMERA_ZOOM_IN, KeyCode::NumpadAdd),
+        rotate: orbit_gesture(
+            settings
+                .as_ref()
+                .and_then(|s| s.key_for(ACTION_CAMERA_ROTATE))
+                .unwrap_or(KeyBinding::Mouse(MouseButton::Right)),
+            &keys,
+            &mouse_buttons,
+        ),
+        zoom_in: binding_just_pressed(ACTION_CAMERA_ZOOM_IN, KeyCode::Equal),
         zoom_out: binding_just_pressed(ACTION_CAMERA_ZOOM_OUT, KeyCode::Minus),
         reset: binding_just_pressed(ACTION_CAMERA_RESET, KeyCode::Home),
     };
@@ -838,5 +864,91 @@ mod tests {
             "camera must be upright (local_y.y > 0.0), got {:?}",
             transform.local_y()
         );
+    }
+
+    #[cfg(feature = "egui")]
+    #[test]
+    fn orbit_gesture_rejects_plain_left_even_when_bound_to_rotate() {
+        let mut app = App::new();
+        app.insert_resource(ButtonInput::<KeyCode>::default());
+        app.insert_resource(ButtonInput::<MouseButton>::default());
+        {
+            let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mouse.press(MouseButton::Left);
+        }
+        let keys = app.world().resource::<ButtonInput<KeyCode>>();
+        let mouse = app.world().resource::<ButtonInput<MouseButton>>();
+        assert!(!orbit_gesture(
+            KeyBinding::Mouse(MouseButton::Left),
+            keys,
+            mouse,
+        ));
+    }
+
+    #[cfg(feature = "egui")]
+    #[test]
+    fn orbit_gesture_allows_rotate_binding_other_than_left() {
+        let mut app = App::new();
+        app.insert_resource(ButtonInput::<KeyCode>::default());
+        app.insert_resource(ButtonInput::<MouseButton>::default());
+        {
+            let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mouse.press(MouseButton::Right);
+        }
+        let keys = app.world().resource::<ButtonInput<KeyCode>>();
+        let mouse = app.world().resource::<ButtonInput<MouseButton>>();
+        assert!(orbit_gesture(
+            KeyBinding::Mouse(MouseButton::Right),
+            keys,
+            mouse,
+        ));
+    }
+
+    #[cfg(feature = "egui")]
+    #[test]
+    fn library_orbit_gesture_rejects_persisted_left_rotate_on_plain_left() {
+        use crate::settings_ui::{GameSettings, Keybind, ACTION_CAMERA_ROTATE};
+
+        // Build the exact binding resolution the library camera_input uses:
+        // persisted setting first, right-mouse fallback otherwise.
+        let mut settings = GameSettings::default();
+        settings.keybinds.push(Keybind {
+            action: ACTION_CAMERA_ROTATE.to_owned(),
+            binding: KeyBinding::Mouse(MouseButton::Left),
+        });
+        let binding = settings
+            .key_for(ACTION_CAMERA_ROTATE)
+            .unwrap_or(KeyBinding::Mouse(MouseButton::Right));
+
+        // No Alt held, plain left press: the library rotate query must stay
+        // disarmed even though the persisted Rotate binding is left mouse.
+        let mut mouse = ButtonInput::<MouseButton>::default();
+        mouse.press(MouseButton::Left);
+        let keys = ButtonInput::<KeyCode>::default();
+        assert!(
+            !orbit_gesture(binding, &keys, &mouse),
+            "library camera_input must not orbit on a plain left press"
+        );
+    }
+
+    #[cfg(feature = "egui")]
+    #[test]
+    fn orbit_gesture_allows_alt_left_even_when_rotate_bound_to_left() {
+        let mut app = App::new();
+        app.insert_resource(ButtonInput::<KeyCode>::default());
+        app.insert_resource(ButtonInput::<MouseButton>::default());
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::AltLeft);
+            let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mouse.press(MouseButton::Left);
+        }
+        let keys = app.world().resource::<ButtonInput<KeyCode>>();
+        let mouse = app.world().resource::<ButtonInput<MouseButton>>();
+        assert!(orbit_gesture(
+            KeyBinding::Mouse(MouseButton::Left),
+            keys,
+            mouse,
+        ));
     }
 }

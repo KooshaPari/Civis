@@ -16,7 +16,9 @@ use bevy::prelude::*;
 use std::f32::consts::TAU;
 
 use crate::pbr_materials::{procedural_pom_material, ProceduralSurfaceKind};
-use crate::terrain::{hash, terrain_height, HEIGHT_SCALE, WATER_LEVEL};
+use crate::terrain::{
+    active_height_scale, active_water_level, active_world_size, hash, terrain_height,
+};
 
 /// Gentle wind sway animation parameters for tree crowns and bushes.
 #[derive(Component, Clone, Copy)]
@@ -183,8 +185,8 @@ fn build_conifer_tier(radius: f32, height: f32, seed: f32, base_rgb: [f32; 3]) -
     for i in 0..=spokes {
         let u = i as f32 / spokes as f32;
         let theta = u * TAU;
-        let jag = if i % 2 == 0 { 1.08 } else { 0.78 }
-            + (hash(i as f32 + seed, seed * 1.9) - 0.5) * 0.16;
+        let jag =
+            if i % 2 == 0 { 1.08 } else { 0.78 } + (hash(i as f32 + seed, seed * 1.9) - 0.5) * 0.16;
         let r = radius * jag;
         let droop = -height * (0.14 + (jag - 0.78).max(0.0) * 0.25);
         let cx = theta.cos();
@@ -242,7 +244,11 @@ fn build_weathered_boulder(radius: f32, seed: f32, snowy: bool) -> Mesh {
             let n = hash((nx * 4.0 + seed).floor(), (nz * 4.0 + ny * 3.0).floor());
             let disp = 0.72 + n * 0.48;
             let squash_y = if ny < 0.0 { 0.55 } else { 0.85 };
-            positions.push([nx * radius * disp, ny * radius * disp * squash_y, nz * radius * disp]);
+            positions.push([
+                nx * radius * disp,
+                ny * radius * disp * squash_y,
+                nz * radius * disp,
+            ]);
             normals.push(Vec3::new(nx, ny, nz).normalize().to_array());
             uvs.push([u * 2.0, v * 2.0]);
 
@@ -288,14 +294,109 @@ fn build_weathered_boulder(radius: f32, seed: f32, snowy: bool) -> Mesh {
     mesh
 }
 
+fn value_noise_2d(x: f32, z: f32) -> f32 {
+    let x0 = x.floor();
+    let z0 = z.floor();
+    let fx = x - x0;
+    let fz = z - z0;
+    let u = fx * fx * (3.0 - 2.0 * fx);
+    let v = fz * fz * (3.0 - 2.0 * fz);
+    let a = hash(x0, z0);
+    let b = hash(x0 + 1.0, z0);
+    let c = hash(x0, z0 + 1.0);
+    let d = hash(x0 + 1.0, z0 + 1.0);
+    lerp(lerp(a, b, u), lerp(c, d, u), v)
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn fbm_2d(x: f32, z: f32, octaves: u32) -> f32 {
+    let mut sum = 0.0;
+    let mut amp = 0.5;
+    let mut freq = 1.0;
+    let mut norm = 0.0;
+    for _ in 0..octaves {
+        sum += value_noise_2d(x * freq, z * freq) * amp;
+        norm += amp;
+        freq *= 2.05;
+        amp *= 0.55;
+    }
+    if norm > 0.0 {
+        (sum / norm).clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
+}
+
+/// Domain-warped grove density: high in forest stands, low in open meadows.
+fn grove_density(world_x: f32, world_z: f32) -> f32 {
+    // Domain warp breaks up grid/cardinal artifacts and creates organic shapes.
+    let wx =
+        world_x * 0.010 + (fbm_2d(world_x * 0.018 + 3.7, world_z * 0.018 - 1.2, 3) - 0.5) * 2.2;
+    let wz =
+        world_z * 0.010 + (fbm_2d(world_x * 0.018 - 8.4, world_z * 0.018 + 5.9, 3) - 0.5) * 2.2;
+    let base = fbm_2d(wx * 2.3, wz * 2.3, 4);
+    // Cellular component: distance to nearest jittered cell center gives natural clumps.
+    let cell = 38.0;
+    let gx = (world_x / cell).floor();
+    let gz = (world_z / cell).floor();
+    let mut min_d = f32::MAX;
+    for oz in -1..=1 {
+        for ox in -1..=1 {
+            let cx = gx + ox as f32;
+            let cz = gz + oz as f32;
+            let jx = hash(cx * 1.71, cz * 2.33) - 0.5;
+            let jz = hash(cx * 2.91, cz * 1.17) - 0.5;
+            let center_x = (cx + 0.5 + jx * 0.75) * cell;
+            let center_z = (cz + 0.5 + jz * 0.75) * cell;
+            let d = ((world_x - center_x).powi(2) + (world_z - center_z).powi(2)).sqrt() / cell;
+            min_d = min_d.min(d);
+        }
+    }
+    let cellular = (1.0 - (min_d * 1.35).clamp(0.0, 1.0)).powf(1.6);
+    (base * 0.65 + cellular * 0.45).clamp(0.0, 1.0)
+}
+
+fn local_slope(world_x: f32, world_z: f32) -> f32 {
+    let half = active_world_size() * 0.5;
+    let sx = world_x + half;
+    let sz = world_z + half;
+    let e = 2.5;
+    let h = terrain_height(sx, sz);
+    let hx = terrain_height(sx + e, sz) - h;
+    let hz = terrain_height(sx, sz + e) - h;
+    (hx * hx + hz * hz).sqrt() / e
+}
+
+fn sample_terrain_height_world(world_x: f32, world_z: f32) -> f32 {
+    let half = active_world_size() * 0.5;
+    terrain_height(world_x + half, world_z + half)
+}
+
+#[derive(Component, Debug, Clone, Copy)]
+pub struct SandboxDecoration;
+
 pub fn spawn_decorations(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    let bark_mat = procedural_pom_material(&mut images, &mut materials, ProceduralSurfaceKind::Bark);
-    let rock_mat = procedural_pom_material(&mut images, &mut materials, ProceduralSurfaceKind::Rock);
+    spawn_decorations_for_active_field(&mut commands, &mut meshes, &mut images, &mut materials);
+}
+
+pub fn spawn_decorations_for_active_field(
+    commands: &mut Commands,
+    meshes: &mut ResMut<Assets<Mesh>>,
+    mut images: &mut ResMut<Assets<Image>>,
+    mut materials: &mut ResMut<Assets<StandardMaterial>>,
+) {
+    let bark_mat =
+        procedural_pom_material(&mut images, &mut materials, ProceduralSurfaceKind::Bark);
+    let rock_mat =
+        procedural_pom_material(&mut images, &mut materials, ProceduralSurfaceKind::Rock);
     let foliage_mat = materials.add(StandardMaterial {
         base_color: Color::WHITE,
         perceptual_roughness: 0.84,
@@ -326,25 +427,60 @@ pub fn spawn_decorations(
     let snowy_boulder = meshes.add(build_weathered_boulder(1.6, 5.3, true));
     let bush_mesh = meshes.add(build_foliage_lobe(0.85, 9.1, [0.20, 0.44, 0.15]));
 
-    for x in (20..236).step_by(20) {
-        for z in (20..236).step_by(20) {
-            let jitter_x = (hash(x as f32 * 0.71, z as f32 * 0.33) - 0.5) * 10.0;
-            let jitter_z = (hash(x as f32 * 0.29, z as f32 * 0.83) - 0.5) * 10.0;
-            let sx = (x as f32 + jitter_x).clamp(8.0, 248.0);
-            let sz = (z as f32 + jitter_z).clamp(8.0, 248.0);
-            let world_x = sx - 128.0;
-            let world_z = sz - 128.0;
+    let world_size = active_world_size();
+    let half = world_size * 0.5;
+    let min = 20.0_f32;
+    let max = (world_size - 20.0).max(min + 1.0);
+    // Slightly denser candidate grid; grove clustering decides actual placement so
+    // forests form dense stands separated by open meadows instead of uniform rows.
+    let step = ((world_size / 18.0).round() as i32).clamp(10, 22) as usize;
+    let mut x = min as i32;
+    while (x as f32) <= max {
+        let mut z = min as i32;
+        while (z as f32) <= max {
+            let xf = x as f32;
+            let zf = z as f32;
+            let jitter_x = (hash(xf * 0.71, zf * 0.33) - 0.5) * (step as f32 * 0.95);
+            let jitter_z = (hash(xf * 0.29, zf * 0.83) - 0.5) * (step as f32 * 0.95);
+            let sx = (xf + jitter_x).clamp(8.0, (world_size - 8.0).max(8.0));
+            let sz = (zf + jitter_z).clamp(8.0, (world_size - 8.0).max(8.0));
+            let world_x = sx - half;
+            let world_z = sz - half;
             let height = terrain_height(sx, sz);
-            if height <= WATER_LEVEL + 1.2 {
+            let water = active_water_level();
+            if height <= water + 1.0 {
+                z += step as i32;
                 continue;
             }
 
-            let noise = hash(sx * 0.31, sz * 0.17);
+            let slope = local_slope(world_x, world_z);
+            let elev_norm = height / active_height_scale().max(1.0);
+            let grove = grove_density(world_x, world_z);
+            let micro = hash(sx * 0.31, sz * 0.17);
+            let shore_d = (height - water).max(0.0);
+            let near_shore = shore_d < 3.5;
+
+            // Natural clustered forest stands: dense in grove cores, open in meadows.
+            let grove_core = grove > 0.58 && slope < 0.34;
+            let grove_edge = grove > 0.46 && grove <= 0.58 && slope < 0.30;
+            let meadow = !grove_core && !grove_edge;
+            let can_tree = slope < 0.42 && elev_norm < 0.82 && !near_shore;
+            let tree_here =
+                can_tree && ((grove_core && micro > 0.18) || (grove_edge && micro > 0.62));
+            let bush_here = !tree_here
+                && can_tree
+                && ((meadow && micro > 0.84) || (grove_edge && micro > 0.42 && micro <= 0.56))
+                && elev_norm < 0.68;
+            let rock_here = !tree_here
+                && !bush_here
+                && ((slope > 0.30 && micro < 0.42)
+                    || (elev_norm > 0.74 && micro < 0.35)
+                    || (micro < 0.08));
+
             let yaw = hash(sx * 0.53, sz * 0.41) * TAU;
             let scale = 0.85 + hash(sx * 0.19, sz * 0.67) * 0.55;
-            let elev_norm = height / HEIGHT_SCALE;
 
-            if noise > 0.52 && elev_norm < 0.72 {
+            if tree_here {
                 // Conifer at higher elevations, Broadleaf Oak in temperate lowlands
                 let is_conifer = elev_norm > 0.52 || hash(sx * 0.89, sz * 0.13) > 0.62;
                 let root_rot = Quat::from_rotation_y(yaw);
@@ -352,6 +488,7 @@ pub fn spawn_decorations(
                 if is_conifer {
                     commands
                         .spawn((
+                            SandboxDecoration,
                             Transform::from_xyz(world_x, height - 0.15, world_z)
                                 .with_rotation(root_rot)
                                 .with_scale(Vec3::splat(scale)),
@@ -392,6 +529,7 @@ pub fn spawn_decorations(
                     // Broadleaf Oak: tapered trunk + 4 angled primary limbs + 7 asymmetric foliage lobes
                     commands
                         .spawn((
+                            SandboxDecoration,
                             Transform::from_xyz(world_x, height - 0.15, world_z)
                                 .with_rotation(root_rot)
                                 .with_scale(Vec3::splat(scale)),
@@ -448,7 +586,70 @@ pub fn spawn_decorations(
                             }
                         });
                 }
-            } else if noise < 0.24 {
+
+                // Dense grove core: add a companion tree for a true stand feel.
+                if grove_core && micro > 0.72 && slope < 0.24 {
+                    let ox = (hash(sx * 1.91, sz * 0.73) - 0.5) * 5.5;
+                    let oz = (hash(sx * 0.63, sz * 1.47) - 0.5) * 5.5;
+                    let wx2 = world_x + ox;
+                    let wz2 = world_z + oz;
+                    let h2 = sample_terrain_height_world(wx2, wz2);
+                    let slope2 = local_slope(wx2, wz2);
+                    if h2 > water + 1.0 && slope2 < 0.38 {
+                        let yaw2 = hash(sx * 0.77, sz * 0.55) * TAU;
+                        let scale2 = scale * (0.72 + hash(sx * 0.41, sz * 0.93) * 0.35);
+                        let is_conifer2 = is_conifer || hash(sx * 0.27, sz * 0.61) > 0.6;
+                        let root_rot2 = Quat::from_rotation_y(yaw2);
+                        if is_conifer2 {
+                            commands.spawn((
+                                SandboxDecoration,
+                                Mesh3d(pine_trunk.clone()),
+                                MeshMaterial3d(bark_mat.clone()),
+                                Transform::from_xyz(wx2, h2 - 0.15, wz2)
+                                    .with_rotation(root_rot2)
+                                    .with_scale(Vec3::splat(scale2)),
+                            ));
+                            commands.spawn((
+                                SandboxDecoration,
+                                Mesh3d(pine_tiers[1].clone()),
+                                MeshMaterial3d(foliage_mat.clone()),
+                                Transform::from_xyz(wx2, h2 - 0.15 + 2.6 * scale2, wz2)
+                                    .with_rotation(root_rot2)
+                                    .with_scale(Vec3::splat(scale2)),
+                                WindSway {
+                                    base_rotation: root_rot2,
+                                    phase: wx2 * 0.13 + wz2 * 0.17,
+                                    amplitude: 0.02,
+                                    speed: 1.35,
+                                },
+                            ));
+                        } else {
+                            commands.spawn((
+                                SandboxDecoration,
+                                Mesh3d(oak_trunk.clone()),
+                                MeshMaterial3d(bark_mat.clone()),
+                                Transform::from_xyz(wx2, h2 - 0.15, wz2)
+                                    .with_rotation(root_rot2)
+                                    .with_scale(Vec3::splat(scale2)),
+                            ));
+                            commands.spawn((
+                                SandboxDecoration,
+                                Mesh3d(oak_lobes[1].clone()),
+                                MeshMaterial3d(foliage_mat.clone()),
+                                Transform::from_xyz(wx2, h2 - 0.15 + 4.0 * scale2, wz2)
+                                    .with_rotation(root_rot2)
+                                    .with_scale(Vec3::splat(scale2)),
+                                WindSway {
+                                    base_rotation: root_rot2,
+                                    phase: wx2 * 0.11 + wz2 * 0.19,
+                                    amplitude: 0.025,
+                                    speed: 1.5,
+                                },
+                            ));
+                        }
+                    }
+                }
+            } else if rock_here {
                 // Weathered boulder (snowy at high altitude, mossy below)
                 let mesh = if elev_norm > 0.76 {
                     snowy_boulder.clone()
@@ -456,16 +657,18 @@ pub fn spawn_decorations(
                     mossy_boulder.clone()
                 };
                 commands.spawn((
+                    SandboxDecoration,
                     Mesh3d(mesh),
                     MeshMaterial3d(rock_mat.clone()),
                     Transform::from_xyz(world_x, height + 0.35 * scale, world_z)
                         .with_rotation(Quat::from_rotation_y(yaw))
                         .with_scale(Vec3::new(scale * 1.15, scale * 0.85, scale)),
                 ));
-            } else if noise < 0.34 && elev_norm < 0.65 {
+            } else if bush_here {
                 // Lowland shrub / bush with subtle wind sway
                 let rot = Quat::from_rotation_y(yaw);
                 commands.spawn((
+                    SandboxDecoration,
                     Mesh3d(bush_mesh.clone()),
                     MeshMaterial3d(foliage_mat.clone()),
                     Transform::from_xyz(world_x, height + 0.35, world_z)
@@ -479,6 +682,8 @@ pub fn spawn_decorations(
                     },
                 ));
             }
+            z += step as i32;
         }
+        x += step as i32;
     }
 }

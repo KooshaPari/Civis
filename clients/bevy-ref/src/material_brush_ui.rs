@@ -45,7 +45,6 @@ use civ_voxel::material::{MaterialDef, MaterialRegistry, Phase, WATER};
 use civ_voxel::MaterialId;
 
 use crate::live_stream::ServerBridge;
-#[cfg(feature = "voxel")]
 use crate::spawn_tools::select_action_binding;
 use crate::ui_theme;
 
@@ -152,31 +151,35 @@ pub const BRUSH_RADIUS_MIN: f32 = 1.0;
 /// Maximum brush radius in voxels.
 pub const BRUSH_RADIUS_MAX: f32 = 16.0;
 
-/// Material-brush action mode (Replace / drop-from-sky / Erase).
+/// Material-brush action mode (Drop / Replace / Fill / Erase).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MaterialPaintMode {
-    /// Overwrite voxels in the brush footprint with the selected material.
+    /// Spawn material in a column above the target; CA carries it down (Powder Toy style).
     #[default]
-    Replace,
-    /// Spawn material in a column above the target; CA carries it down.
     AdditiveDrop,
-    /// Clear voxels in the footprint (write air/empty).
+    /// Overwrite voxels/biome in the brush footprint with the selected material.
+    Replace,
+    /// Fill depressions / level toward brush target for a "bucket/fill" feel.
+    Fill,
+    /// Clear voxels in the footprint (write air/empty) and reset biome.
     Erase,
 }
 
 impl MaterialPaintMode {
     /// All modes in UI order.
-    pub const ALL: [MaterialPaintMode; 3] = [
-        MaterialPaintMode::Replace,
+    pub const ALL: [MaterialPaintMode; 4] = [
         MaterialPaintMode::AdditiveDrop,
+        MaterialPaintMode::Replace,
+        MaterialPaintMode::Fill,
         MaterialPaintMode::Erase,
     ];
 
     /// Short label for the cluster combobox + radio rows.
     pub fn label(self) -> &'static str {
         match self {
+            MaterialPaintMode::AdditiveDrop => "Drop",
             MaterialPaintMode::Replace => "Replace",
-            MaterialPaintMode::AdditiveDrop => "Additive drop",
+            MaterialPaintMode::Fill => "Fill",
             MaterialPaintMode::Erase => "Erase",
         }
     }
@@ -213,7 +216,7 @@ impl Default for SelectedMaterial {
             .unwrap_or(WATER);
         Self {
             material,
-            mode: MaterialPaintMode::Replace,
+            mode: MaterialPaintMode::AdditiveDrop, // Powder Toy style default: Drop
             size: 4.0,
             strength: 1.0,
         }
@@ -236,11 +239,25 @@ impl SelectedMaterial {
 #[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MaterialPaintArmed(pub bool);
 
-/// Whether the palette panel is shown (toggled by the HUD; default on).
+/// Whether the standalone palette window is shown.
+///
+/// Default is closed because the bottom dock drawer owns material selection.
+/// The floating window is a legacy fallback and should not compete with the dock.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MaterialPaletteOpen(pub bool);
 
 impl Default for MaterialPaletteOpen {
+    fn default() -> Self {
+        Self(false)
+    }
+}
+
+/// When true, material selection is owned by the bottom dock drawer and the
+/// standalone floating Material Brush window stays hidden.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaterialBrushDocked(pub bool);
+
+impl Default for MaterialBrushDocked {
     fn default() -> Self {
         Self(true)
     }
@@ -271,6 +288,7 @@ impl Plugin for MaterialBrushPlugin {
         app.init_resource::<SelectedMaterial>()
             .init_resource::<MaterialPaintArmed>()
             .init_resource::<MaterialPaletteOpen>()
+            .init_resource::<MaterialBrushDocked>()
             .add_systems(
                 Update,
                 (sync_paint_armed_from_tool, close_brush_for_autoshot),
@@ -289,18 +307,23 @@ impl Plugin for MaterialBrushPlugin {
         // The actual world paint only exists when the voxel sim is compiled in.
         #[cfg(feature = "voxel")]
         app.add_systems(Update, paint_into_voxel_grid);
+
+        // Standalone (non-voxel) fallback: paint material as biome onto the
+        // active terrain field so the material brush has a visible effect.
+        #[cfg(not(feature = "voxel"))]
+        app.add_systems(Update, paint_material_into_active_field);
     }
 }
 
-/// Arm the material brush exactly while `SpawnTool::Terraform` is the active
-/// tool, so selecting the material sub-tools flips on `MaterialPaintArmed` and
-/// any other tool flips it off. Keeps the paint gate in sync with the HUD
-/// palette without the paint system needing to know about the tool enum.
+/// Arm the material brush only while the active tool is the material paint tool.
+///
+/// This must NOT arm during general Terraform sculpting; Terraform and material
+/// paint are mutually exclusive tool modes.
 fn sync_paint_armed_from_tool(
     active: Res<crate::spawn_tools::ActiveTool>,
     mut armed: ResMut<MaterialPaintArmed>,
 ) {
-    let want = active.tool == crate::spawn_tools::SpawnTool::Terraform;
+    let want = active.tool == crate::spawn_tools::SpawnTool::PaintMaterial;
     if armed.0 != want {
         armed.0 = want;
     }
@@ -470,12 +493,15 @@ fn paint_gas_wisp(painter: &egui::Painter, rect: egui::Rect, seed: u32) {
 fn material_palette_panel(
     mut contexts: bevy_egui::EguiContexts,
     open: Res<MaterialPaletteOpen>,
+    docked: Res<MaterialBrushDocked>,
     armed: Res<MaterialPaintArmed>,
     mut selected: ResMut<SelectedMaterial>,
     bridge: Option<Res<ServerBridge>>,
     mode: Option<Res<crate::AttachMode>>,
 ) {
-    if !open.0 {
+    // Dock owns material selection; keep the standalone window hidden to avoid
+    // competing floating brush UIs.
+    if docked.0 || !open.0 {
         return;
     }
     let Ok(ctx) = contexts.ctx_mut() else {
@@ -506,6 +532,55 @@ fn material_palette_panel(
             palette_panel_body(ui, active_name, armed.0, &shelves, &mut selected, live);
             ui_theme::liquid_glass_finish(ui.painter(), ui.min_rect(), ui_theme::RADIUS_PANEL);
         });
+}
+
+/// Compact material swatch grid for embedding inside the bottom dock drawer.
+///
+/// This is the dock-owned material selector; it does not create a floating window.
+pub fn draw_material_swatches_compact(ui: &mut egui::Ui, selected: &mut SelectedMaterial) {
+    let registry = MaterialRegistry::standard();
+    let shelves = build_shelves(registry);
+    let active_name = registry
+        .get(selected.material)
+        .map(|m| m.name)
+        .unwrap_or("—");
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Material").color(ui_theme::DIM).small());
+        ui.label(egui::RichText::new(active_name).strong().color(ui_theme::ACCENT_HI));
+    });
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        for (family, mats) in &shelves {
+            if mats.is_empty() {
+                continue;
+            }
+            ui.label(egui::RichText::new(family.label()).small().color(family.accent()));
+            for def in mats {
+                let is_selected = selected.material == def.id;
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+                let resp = resp.on_hover_text(def.name);
+                if resp.clicked() {
+                    selected.material = def.id;
+                }
+                let inner = rect.shrink(1.0);
+                let base = swatch_color(def);
+                let painter = ui.painter();
+                paint_swatch_gloss(painter, inner, base, 6.0);
+                paint_swatch_phase_hint(painter, inner, def.phase, u32::from(def.id.0));
+                paint_swatch_bevel(painter, inner);
+                let stroke = if is_selected {
+                    egui::Stroke::new(2.0, family.accent())
+                } else if resp.hovered() {
+                    egui::Stroke::new(1.0, ui_theme::ACCENT_HI)
+                } else {
+                    egui::Stroke::new(1.0, ui_theme::BORDER)
+                };
+                painter.rect_stroke(inner, 6.0, stroke, egui::StrokeKind::Inside);
+            }
+            ui.add_space(6.0);
+        }
+    });
 }
 
 /// Window interior: header, cluster combobox, and family swatch shelves.
@@ -796,6 +871,152 @@ fn voxel_dither(x: i64, y: i64, z: i64, salt: u64) -> f32 {
     h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
     h ^= h >> 33;
     (h >> 40) as f32 / (1u64 << 24) as f32
+}
+
+/// Standalone (non-voxel) material paint: stamp selected material as biome/height
+/// on the active terrain field and update the Surface mesh.
+#[cfg(not(feature = "voxel"))]
+fn paint_material_into_active_field(
+    buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    settings: Option<Res<crate::spawn_tools::GameSettings>>,
+    armed: Res<MaterialPaintArmed>,
+    selected: Res<SelectedMaterial>,
+    marker: Res<crate::spawn_tools::CursorMarker>,
+    over_ui: Res<crate::spawn_tools::PointerOverUi>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut surface: Query<(&mut Mesh3d, &crate::terrain::SandboxTerrain)>,
+) {
+    let paint_pressed =
+        crate::spawn_tools::select_action_binding(settings.as_deref()).is_pressed(&keys, &buttons);
+    if !armed.0 || over_ui.0 || !paint_pressed {
+        return;
+    }
+    let Some(centre) = marker.position else {
+        return;
+    };
+    let radius = selected.clamped_size();
+    let strength = selected.strength.clamp(0.0, 1.0);
+    let mode = selected.mode;
+    let biome = material_biome_id(selected.material);
+    let mat_name = MaterialRegistry::standard()
+        .get(selected.material)
+        .map(|m| m.name.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_water = mat_name.contains("water") || mat_name.contains("gas");
+
+    // Fast in-place dirty-rect update: no full mesh rebuild, no index rebuild.
+    for (mesh3d, kind) in &mut surface {
+        if kind.0 != crate::terrain::SandboxTerrainKind::Surface {
+            continue;
+        }
+        let Some(mesh) = meshes.get_mut(&mesh3d.0) else {
+            continue;
+        };
+        crate::terrain::mutate_active_field_dirty_rect(
+            centre.x,
+            centre.z,
+            radius,
+            mesh,
+            |field| {
+                let Some((cx, cz)) = field.world_to_cell(centre.x, centre.z) else {
+                    return;
+                };
+                let cell = field.world_size / (field.grid.saturating_sub(1).max(1) as f32);
+                let r_cells = (radius / cell).ceil().max(1.0) as i32;
+                let target_level = field.height_at(cx, cz);
+                for dz in -r_cells..=r_cells {
+                    for dx in -r_cells..=r_cells {
+                        let x = cx as i32 + dx;
+                        let z = cz as i32 + dz;
+                        if x < 0 || z < 0 || x >= field.grid as i32 || z >= field.grid as i32 {
+                            continue;
+                        }
+                        let (x, z) = (x as usize, z as usize);
+                        let wx = x as f32 * cell - field.world_size * 0.5;
+                        let wz = z as f32 * cell - field.world_size * 0.5;
+                        let dist = ((wx - centre.x).powi(2) + (wz - centre.z).powi(2)).sqrt();
+                        if dist > radius {
+                            continue;
+                        }
+                        let w = (1.0 - (dist / radius.max(0.001))).clamp(0.0, 1.0);
+                        if strength < 1.0 {
+                            let h = ((x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                ^ (z as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+                                ^ (selected.material.0 as u64).wrapping_mul(0x1656_67B1_9E37_79F9))
+                                >> 11;
+                            let p = (h as f32) / ((1u64 << 53) as f32);
+                            if p > strength {
+                                continue;
+                            }
+                        }
+                        match mode {
+                            MaterialPaintMode::Erase => {
+                                // Erase lowers and resets to Rock/Grassland (never DeepOcean 0).
+                                let reset = if field.height_at(x, z) > field.water_level + 1.0 {
+                                    5
+                                } else {
+                                    9
+                                };
+                                field.set_biome(x, z, reset);
+                                field.add_height(x, z, -1.2 * strength * w);
+                            }
+                            MaterialPaintMode::Replace => {
+                                // Replace tints biome without height change.
+                                field.set_biome(x, z, biome);
+                            }
+                            MaterialPaintMode::Fill => {
+                                // Fill levels depressions toward local target.
+                                let h = field.height_at(x, z);
+                                if h < target_level {
+                                    let dh = ((target_level - h) * 0.35 * w)
+                                        .clamp(0.0, 1.5 * strength);
+                                    field.add_height(x, z, dh);
+                                }
+                                field.set_biome(x, z, biome);
+                            }
+                            MaterialPaintMode::AdditiveDrop => {
+                                // Drop: piles +1.5m solids/powders, or carves/pools -1.2m Water (biome 1/11).
+                                if is_water {
+                                    field.set_biome(x, z, if w > 0.5 { 1 } else { 11 });
+                                    field.add_height(x, z, -1.2 * strength * w);
+                                } else {
+                                    field.set_biome(x, z, biome);
+                                    field.add_height(x, z, 1.5 * strength * w);
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        );
+    }
+}
+
+#[cfg(not(feature = "voxel"))]
+fn material_biome_id(material: MaterialId) -> u8 {
+    // Best-effort mapping from voxel material ids/names to terrain biome ids.
+    let name = MaterialRegistry::standard()
+        .get(material)
+        .map(|m| m.name.to_ascii_lowercase())
+        .unwrap_or_default();
+    if name.contains("water") {
+        1
+    } else if name.contains("sand") {
+        2
+    } else if name.contains("grass") || name.contains("plant") || name.contains("moss") {
+        5
+    } else if name.contains("snow") || name.contains("ice") {
+        8
+    } else if name.contains("stone") || name.contains("rock") || name.contains("ore") {
+        7
+    } else if name.contains("dirt") || name.contains("soil") || name.contains("mud") {
+        3
+    } else if name.contains("lava") || name.contains("fire") || name.contains("ash") {
+        2
+    } else {
+        ((material.0 as u16 % 9) as u8).max(1)
+    }
 }
 
 #[cfg(test)]

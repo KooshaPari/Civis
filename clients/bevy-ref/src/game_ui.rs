@@ -9,25 +9,28 @@
 
 use crate::menus::GameUiMode;
 use crate::tool_categories::{ActiveSubTool, SubTool, CATEGORIES};
-use crate::ui_theme::{CHIP_FILL, NEON_HI, KC_BG_SOFT, KC_DIVIDER, KC_TEXT_1, KC_TEXT_2, KC_TEXT_3};
+use crate::ui_theme::{
+    CHIP_FILL, KC_BG_SOFT, KC_DIVIDER, KC_TEXT_1, KC_TEXT_2, KC_TEXT_3, NEON_HI,
+};
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts, EguiPlugin, EguiPrimaryContextPass};
 
 use civ_protocol_3d::{CivilianNeeds3d, CivilianStateEntry};
 
+use crate::direct_control::{direct_control_button_result, DirectControlPin};
 use crate::game_laws::GameLawsOpen;
 use crate::live_pick::LiveSelection;
+use crate::material_brush_ui::{self, SelectedMaterial};
 use crate::settings_ui::{
     GameSettings, KeyBinding, ACTION_CYCLE_SIM_SPEED, ACTION_SPEED_10X, ACTION_SPEED_1X,
     ACTION_SPEED_2X, ACTION_SPEED_5X,
 };
 use crate::spawn_tools::{ActiveTool, BuildingSpawnKind, SpawnTool};
-use crate::{AttachMode, LiveEntityKind, SelectedLiveEntity};
-use std::collections::HashMap;
 use crate::terraform_brush::BrushSettings;
-use crate::material_brush_ui::{self, SelectedMaterial};
+use crate::{AttachMode, LiveEntityKind, SelectedLiveEntity};
+use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::system::SystemParam;
-use crate::direct_control::{direct_control_button_result, DirectControlPin};
+use std::collections::HashMap;
 
 /// Active left-panel cluster tab.
 ///
@@ -282,9 +285,245 @@ impl GodActionToast {
         self.ttl_secs = GOD_ACTION_TOAST_DURATION_SECS;
     }
 
+    /// Show `message` with a shorter lifetime for rapid brush strokes.
+    pub fn show_brief(&mut self, message: impl Into<String>) {
+        self.message = message.into();
+        self.ttl_secs = GOD_ACTION_TOAST_BRIEF_SECS;
+    }
+
     #[must_use]
     pub fn visible(&self) -> bool {
         !self.message.is_empty() && self.ttl_secs > 0.0
+    }
+}
+
+/// Seconds a rapid tool-stroke feedback toast stays visible in the HUD.
+pub const GOD_ACTION_TOAST_BRIEF_SECS: f32 = 1.6;
+
+/// Active biome table shared by the biome picker chip and the HUD status line.
+pub const BIOME_OPTIONS: [(&str, u8); 12] = [
+    ("Grassland", 5),
+    ("Forest", 6),
+    ("Desert", 3),
+    ("Savanna", 4),
+    ("Taiga", 7),
+    ("Tundra", 8),
+    ("Rock", 9),
+    ("Snow", 10),
+    ("Beach", 2),
+    ("River", 11),
+    ("Shallow", 1),
+    ("DeepOcean", 0),
+];
+
+/// Player-facing name of `biome_id`, or `—` for an unknown id.
+#[must_use]
+pub fn biome_name(biome_id: u8) -> &'static str {
+    BIOME_OPTIONS
+        .iter()
+        .find(|(_, id)| *id == biome_id)
+        .map_or("—", |(name, _)| *name)
+}
+
+/// Color coding for the 3D cursor ring + HUD status chip per sub-tool.
+///
+/// Terraform verbs get distinct hues so the player can tell Raise / Lower /
+/// Flatten / PaintBiome apart at a glance while dragging.
+#[must_use]
+pub fn tool_ring_color(sub: SubTool) -> egui::Color32 {
+    match sub {
+        SubTool::Raise => egui::Color32::from_rgb(120, 235, 155),
+        SubTool::Lower => egui::Color32::from_rgb(255, 150, 105),
+        SubTool::Flatten => egui::Color32::from_rgb(125, 205, 255),
+        SubTool::Smooth => egui::Color32::from_rgb(195, 170, 255),
+        SubTool::PaintBiome => egui::Color32::from_rgb(165, 225, 105),
+        SubTool::Water | SubTool::WaterSource => egui::Color32::from_rgb(80, 190, 245),
+        SubTool::WaterSink => egui::Color32::from_rgb(245, 160, 85),
+        SubTool::Sand | SubTool::Dirt | SubTool::Stone => egui::Color32::from_rgb(235, 195, 120),
+        SubTool::Lava => egui::Color32::from_rgb(255, 105, 75),
+        SubTool::Gas => egui::Color32::from_rgb(200, 185, 245),
+        SubTool::Meteor
+        | SubTool::Flood
+        | SubTool::Quake
+        | SubTool::Storm
+        | SubTool::Wildfire
+        | SubTool::Plague => egui::Color32::from_rgb(255, 95, 110),
+        _ => ACCENT,
+    }
+}
+
+/// One-line armed-state summary for the active sub-tool, shown just above the
+/// bottom dock so no tool ever looks inert.
+#[must_use]
+pub fn armed_status_line(
+    sub: SubTool,
+    brush: Option<&BrushSettings>,
+    material: Option<&SelectedMaterial>,
+) -> String {
+    match sub {
+        SubTool::PaintBiome => match brush {
+            Some(b) => format!(
+                "Biome: {} · brush r{} · str {:.0}%",
+                biome_name(b.biome_id),
+                b.radius.round() as u32,
+                b.strength * 100.0
+            ),
+            None => "Biome: Grassland (terrain mode)".to_string(),
+        },
+        SubTool::Raise | SubTool::Lower | SubTool::Flatten | SubTool::Smooth => match brush {
+            Some(b) => format!(
+                "{} · {} r{} · str {:.0}% · {}",
+                sub.label(),
+                b.shape.label(),
+                b.radius.round() as u32,
+                b.strength * 100.0,
+                b.op.label()
+            ),
+            None => format!("{} · terrain brush", sub.label()),
+        },
+        SubTool::Water
+        | SubTool::Sand
+        | SubTool::Dirt
+        | SubTool::Stone
+        | SubTool::Lava
+        | SubTool::Gas => match material {
+            Some(m) => format!(
+                "Material Brush ARMED · {} · {} · size {:.1}",
+                m.material_name(),
+                m.mode.label(),
+                m.clamped_size()
+            ),
+            None => format!("Material Brush ARMED · {} · Drop", sub.label()),
+        },
+        SubTool::WaterSource | SubTool::WaterSink => {
+            let kind = if sub == SubTool::WaterSource {
+                "Source"
+            } else {
+                "Sink"
+            };
+            format!("Water {kind} ARMED · click terrain to plop emitter")
+        }
+        _ => format!("{} · {}", sub.label(), sub.hint()),
+    }
+}
+
+/// Compact badge shown on the material palette / dock drawer while paint is armed.
+#[must_use]
+pub fn material_armed_badge(armed: bool, mode: material_brush_ui::MaterialPaintMode) -> String {
+    if armed {
+        format!("ARMED · {}", mode.label())
+    } else {
+        "IDLE".to_string()
+    }
+}
+
+/// Format an emitter placement stroke for the HUD toast + status line.
+#[must_use]
+pub fn emitter_feedback(kind: SubTool, placed_count: u32, radius_m: f32, flow_rate: u32) -> String {
+    let label = match kind {
+        SubTool::WaterSource => "Source",
+        SubTool::WaterSink => "Sink",
+        _ => "Emitter",
+    };
+    format!("{label} placed ({placed_count} total) · r{radius_m:.0}m · flow {flow_rate}/tick")
+}
+
+/// Format a live terraform stroke readout (tool, cumulative delta, brush radius).
+#[must_use]
+pub fn terraform_stroke_feedback(
+    sub: SubTool,
+    stroke_count: u32,
+    delta: f32,
+    radius: f32,
+) -> String {
+    let sign = if delta >= 0.0 { "+" } else { "" };
+    format!(
+        "{} stroke #{} · Δ{sign}{delta:.1} · r{}",
+        sub.label(),
+        stroke_count,
+        radius.round() as u32
+    )
+}
+
+/// Format a material paint stamp readout for the HUD status / toast line.
+#[must_use]
+pub fn material_stamp_feedback(
+    mode: material_brush_ui::MaterialPaintMode,
+    material_name: &str,
+    voxels: u32,
+) -> String {
+    format!("{} {material_name}: {voxels} voxels", mode.label())
+}
+
+/// Per-frame tool feedback state (counts, last stroke readout, armed tool).
+///
+/// Owned by [`GameUiPlugin`] and consumed by the bottom dock status line plus
+/// the transient god-action toast. Stroke producers (terraform, material paint,
+/// hydrology emitters) call [`ToolFeedback::record_stroke`] so the HUD always
+/// shows that a click actually affected the world.
+#[derive(Resource, Debug, Clone, Default)]
+pub struct ToolFeedback {
+    /// Total strokes recorded for the currently armed sub-tool.
+    pub stroke_count: u32,
+    /// Cumulative signed height delta from terraform strokes.
+    pub terraform_delta: f32,
+    /// Number of voxels written by the last material stamp.
+    pub last_voxels: u32,
+    /// Count of placed hydrology source/sink emitters.
+    pub emitter_count: u32,
+    /// Flow rate of the most recently placed emitter.
+    pub emitter_flow_rate: u32,
+    /// Radius of the most recently placed emitter (metres).
+    pub emitter_radius_m: f32,
+    /// Last human-readable stroke message.
+    pub last_message: String,
+    /// Sub-tool that produced the last stroke.
+    pub last_subtool: Option<SubTool>,
+}
+
+impl ToolFeedback {
+    /// Record a stroke and its player-visible readout, resetting counters when
+    /// switching to a different sub-tool.
+    pub fn record_stroke(&mut self, sub: SubTool, message: impl Into<String>) {
+        if self.last_subtool != Some(sub) {
+            self.stroke_count = 0;
+            self.terraform_delta = 0.0;
+            self.last_voxels = 0;
+        }
+        self.stroke_count = self.stroke_count.saturating_add(1);
+        self.last_subtool = Some(sub);
+        self.last_message = message.into();
+    }
+
+    /// Record a terraform stroke and accumulate its signed height delta.
+    pub fn record_terraform(&mut self, sub: SubTool, delta: f32, radius: f32) -> String {
+        if self.last_subtool != Some(sub) {
+            self.stroke_count = 0;
+            self.terraform_delta = 0.0;
+        }
+        self.last_subtool = Some(sub);
+        self.stroke_count = self.stroke_count.saturating_add(1);
+        self.terraform_delta += delta;
+        let msg = terraform_stroke_feedback(sub, self.stroke_count, self.terraform_delta, radius);
+        self.last_message = msg.clone();
+        msg
+    }
+
+    /// Record a placed hydrology emitter and bump the placed count.
+    pub fn record_emitter(&mut self, sub: SubTool, radius_m: f32, flow_rate: u32) -> String {
+        self.emitter_count = self.emitter_count.saturating_add(1);
+        self.emitter_radius_m = radius_m;
+        self.emitter_flow_rate = flow_rate;
+        let msg = emitter_feedback(sub, self.emitter_count, radius_m, flow_rate);
+        self.record_stroke(sub, msg.clone());
+        msg
+    }
+
+    /// Reset emitter count when a new session starts.
+    pub fn reset_emitters(&mut self) {
+        self.emitter_count = 0;
+        self.emitter_flow_rate = 0;
+        self.emitter_radius_m = 0.0;
     }
 }
 
@@ -374,6 +613,8 @@ impl Plugin for GameUiPlugin {
             // Toast resource is owned here: `tick_god_action_toast` / HUD draw
             // always need it. `GodActionsPlugin` may also init it (idempotent).
             .init_resource::<GodActionToast>()
+            .init_resource::<ToolFeedback>()
+            .init_resource::<DirectControlPin>()
             // Holocron motion state is intentionally NOT registered here yet —
             // `step_flyout_motion` exists as `#[allow(dead_code)]` for the
             // deferred WGSL/3D anim timeline (see the doc comment on
@@ -395,35 +636,18 @@ impl Plugin for GameUiPlugin {
                     handle_speed_shortcuts,
                     handle_category_hotkeys,
                     tick_god_action_toast,
+                    sync_tool_feedback_toast,
                 ),
             )
             // EguiPrimaryContextPass is REQUIRED: moving draw to Update panics.
-            // `load_tool_icons` registers the PNGs as egui textures and must run
-            // before `draw_game_ui` consumes them. Bevy 0.18 dropped the
-            // `IntoSystemConfigs::chain()` method on 2-element system tuples
-            // (the call resolves to `Curve::chain` instead), so we declare two
-            // named sets and order them via `.before()`. `step_flyout_motion`
-            // lives on Update so the anim ticks every frame the world is
-            // stepping (the HUD itself is gated on `GameUiMode`, but the
-            // motion resource is always present so a player who opens a menu
-            // while a drawer is mid-animation finds it settled next time the
-            // HUD comes back).
+            // `load_tool_icons` / `load_hud_panel` register the textures and must run
+            // before `draw_game_ui` consumes them; `.chain()` enforces that order.
             .add_systems(
                 EguiPrimaryContextPass,
-                // apply_keycap_theme MUST run first: it sets the global egui
-                // Style/Visuals (Keycap Palette + holocron chrome) before any
-                // draw call can consume it. load_tool_icons and draw_game_ui
-                // follow in order.
-                //
-                // Note: apply_keycap_theme is a one-shot Startup system (registered
-                // via add_systems(Startup, …) below) — re-applying every frame
-                // causes a "broken lightbulb" flicker between text rendering and
-                // the panel chrome texture paint.
                 (load_tool_icons, load_hud_panel, draw_game_ui)
                     .chain()
                     .run_if(in_state(crate::menus::AppState::Playing)),
             );
-
         // Apply the keycap theme exactly once at Startup so per-frame theme
         // re-application (which causes visible flicker with the panel chrome
         // textures) never happens.
@@ -594,7 +818,7 @@ fn handle_speed_shortcuts(
     if binding_just_pressed(ACTION_SPEED_10X, KeyCode::Digit4, &settings) {
         speed.multiplier = 10.0;
     }
-    if binding_just_pressed(ACTION_CYCLE_SIM_SPEED, KeyCode::Equal, &settings) {
+    if binding_just_pressed(ACTION_CYCLE_SIM_SPEED, KeyCode::BracketLeft, &settings) {
         speed.multiplier = match speed.multiplier {
             value if speed_value_matches(value, 0.0) => 1.0,
             value if speed_value_matches(value, 1.0) => 2.0,
@@ -621,7 +845,6 @@ fn draw_game_ui(
     mut building_kind: ResMut<BuildingSpawnKind>,
     mut active_subtool: ResMut<ActiveSubTool>,
     mut dock_brush: DockBrushParams<'_>,
-    _god_action_toast: Res<GodActionToast>,
     hud_panels: Res<HudPanelAssets>,
 ) {
     if !crate::menus::in_playing(mode) {
@@ -668,7 +891,11 @@ fn draw_game_ui(
         dock_brush.brush.as_deref_mut(),
         dock_brush.selected_material.as_deref_mut(),
         &mut speed,
+        &dock_brush.tool_feedback,
+        &dock_brush.god_action_toast,
     );
+
+    direct_control_banner(ctx, &dock_brush.direct_control_pin);
 }
 
 #[derive(SystemParam)]
@@ -676,6 +903,51 @@ struct DockBrushParams<'w> {
     brush: Option<ResMut<'w, BrushSettings>>,
     selected_material: Option<ResMut<'w, SelectedMaterial>>,
     direct_control_pin: ResMut<'w, DirectControlPin>,
+    tool_feedback: Res<'w, ToolFeedback>,
+    god_action_toast: Res<'w, GodActionToast>,
+}
+
+/// Copy the most recent tool stroke into the god-action toast so every click
+/// produces visible feedback even when the event feed is off-screen.
+fn sync_tool_feedback_toast(feedback: Res<ToolFeedback>, mut toast: ResMut<GodActionToast>) {
+    if feedback.last_message.is_empty() || feedback.last_subtool.is_none() {
+        return;
+    }
+    if toast.message != feedback.last_message {
+        toast.show_brief(feedback.last_message.clone());
+    }
+}
+
+/// Crisp active-mode banner shown while F8 direct control is pinned.
+fn direct_control_banner(ctx: &egui::Context, pin: &DirectControlPin) {
+    if !pin.is_active() {
+        return;
+    }
+    egui::Area::new(egui::Id::new("civis_direct_control_banner"))
+        .anchor(egui::Align2::CENTER_TOP, [0.0, 66.0])
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(ACCENT.gamma_multiply(0.24))
+                .stroke(egui::Stroke::new(1.6, ACCENT))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(14, 7))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("◉ DIRECT CONTROL")
+                                .color(ACCENT)
+                                .strong(),
+                        );
+                        ui.label(
+                            egui::RichText::new("WASD / arrows to move · F8 or Esc to release")
+                                .color(KC_TEXT_1)
+                                .small(),
+                        );
+                    });
+                });
+        });
 }
 
 /// Compact needs line for the selection inspector (`F 82% · S 70% · …`).
@@ -816,6 +1088,8 @@ fn bottom_cluster(
     mut brush: Option<&mut BrushSettings>,
     mut selected_material: Option<&mut SelectedMaterial>,
     speed: &mut GameSpeed,
+    feedback: &ToolFeedback,
+    toast: &GodActionToast,
 ) {
     let active_cat = active_subtool
         .active_category()
@@ -840,19 +1114,32 @@ fn bottom_cluster(
                         |ui| {
                             ui.set_max_width(760.0);
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(cat.icon).size(14.0).color(cat.accent));
+                                ui.label(
+                                    egui::RichText::new(cat.icon).size(14.0).color(cat.accent),
+                                );
                                 ui.label(egui::RichText::new(cat.label).color(KC_TEXT_1).strong());
                                 ui.label(egui::RichText::new(cat.hotkey).color(KC_TEXT_3).small());
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.small_button("x").on_hover_text("Hide drawer").clicked() {
-                                        active_subtool.open_category = None;
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(active_subtool.current.label())
-                                            .color(cat.accent)
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .small_button("x")
+                                            .on_hover_text("Hide drawer")
+                                            .clicked()
+                                        {
+                                            active_subtool.open_category = None;
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "◉ {}",
+                                                active_subtool.current.label()
+                                            ))
+                                            .color(tool_ring_color(active_subtool.current))
+                                            .strong()
                                             .small(),
-                                    );
-                                });
+                                        );
+                                    },
+                                );
                             });
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
@@ -860,18 +1147,28 @@ fn bottom_cluster(
                                 for &sub in cat.subtools {
                                     let selected = active_subtool.current == sub;
                                     let capable = sub.is_active_capable();
-                                    let label = egui::RichText::new(format!("{}  {}", sub.icon(), sub.label()))
-                                        .size(13.0)
-                                        .color(if selected { KC_TEXT_1 } else if capable { KC_TEXT_2 } else { KC_TEXT_3 });
+                                    let label = egui::RichText::new(format!(
+                                        "{}  {}",
+                                        sub.icon(),
+                                        sub.label()
+                                    ))
+                                    .size(13.0)
+                                    .color(if selected {
+                                        KC_TEXT_1
+                                    } else if capable {
+                                        KC_TEXT_2
+                                    } else {
+                                        KC_TEXT_3
+                                    });
                                     let fill = if selected {
-                                        cat.accent.gamma_multiply(0.28)
+                                        cat.accent.gamma_multiply(0.32)
                                     } else if capable {
                                         KC_BG_SOFT.gamma_multiply(0.72)
                                     } else {
                                         KC_BG_SOFT.gamma_multiply(0.35)
                                     };
                                     let stroke = if selected {
-                                        egui::Stroke::new(1.2, cat.accent)
+                                        egui::Stroke::new(1.6, cat.accent)
                                     } else {
                                         egui::Stroke::new(1.0, KC_DIVIDER)
                                     };
@@ -881,11 +1178,46 @@ fn bottom_cluster(
                                         .corner_radius(egui::CornerRadius::same(10))
                                         .min_size(egui::vec2(88.0, 30.0));
                                     let resp = ui.add_enabled(capable, btn);
-                                    let resp = resp.on_hover_text(if capable {
-                                        format!("{}  ({})", sub.label(), cat.hotkey)
+                                    let resp = if resp.has_focus() {
+                                        resp.highlight()
+                                    } else {
+                                        resp
+                                    };
+                                    let hover = if capable {
+                                        format!(
+                                            "{} ({}){}",
+                                            sub.label(),
+                                            cat.hotkey,
+                                            if selected { " - selected" } else { "" }
+                                        )
                                     } else {
                                         format!("{} (not wired yet)", sub.label())
+                                    };
+                                    resp.widget_info(|| {
+                                        egui::WidgetInfo::selected(
+                                            egui::WidgetType::Button,
+                                            capable,
+                                            selected,
+                                            format!("{} tool", sub.label()),
+                                        )
                                     });
+                                    let resp = resp.on_hover_text(hover);
+                                    if sub.is_hydrology_emitter() && feedback.emitter_count > 0 {
+                                        let tag = if sub == SubTool::WaterSource {
+                                            "S"
+                                        } else {
+                                            "K"
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{tag}:{}",
+                                                feedback.emitter_count
+                                            ))
+                                            .color(tool_ring_color(sub))
+                                            .small()
+                                            .strong(),
+                                        );
+                                    }
                                     if resp.clicked() {
                                         apply_subtool_selection(
                                             sub,
@@ -906,7 +1238,38 @@ fn bottom_cluster(
                                 active_subtool.current,
                                 brush.as_deref_mut(),
                                 selected_material.as_deref_mut(),
+                                feedback,
                             );
+
+                            ui.add_space(4.0);
+                            let status_color = tool_ring_color(active_subtool.current);
+                            let status = if toast.visible() && !toast.message.is_empty() {
+                                toast.message.clone()
+                            } else {
+                                armed_status_line(
+                                    active_subtool.current,
+                                    brush.as_deref(),
+                                    selected_material.as_deref(),
+                                )
+                            };
+                            ui.label(
+                                egui::RichText::new(format!("● {status}"))
+                                    .color(status_color)
+                                    .small()
+                                    .strong(),
+                            );
+                            if active_subtool.current.is_hydrology_emitter() {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Placed emitters: {} · r{:.0}m · flow {}/tick",
+                                        feedback.emitter_count,
+                                        feedback.emitter_radius_m,
+                                        feedback.emitter_flow_rate
+                                    ))
+                                    .color(KC_TEXT_2)
+                                    .small(),
+                                );
+                            }
                         },
                     );
                     ui.add_space(8.0);
@@ -922,34 +1285,72 @@ fn bottom_cluster(
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
                             for (idx, category) in CATEGORIES.iter().enumerate() {
-                                let selected = CATEGORIES[idx].subtools.contains(&active_subtool.current);
+                                let selected =
+                                    CATEGORIES[idx].subtools.contains(&active_subtool.current);
                                 let open = active_subtool.open_category == Some(idx);
                                 let fill = if selected {
-                                    category.accent.gamma_multiply(0.24)
+                                    category.accent.gamma_multiply(0.30)
                                 } else {
-                                    KC_BG_SOFT.gamma_multiply(0.45)
+                                    KC_BG_SOFT.gamma_multiply(0.55)
                                 };
                                 let stroke = if selected || open {
-                                    egui::Stroke::new(1.2, category.accent)
+                                    egui::Stroke::new(1.6, category.accent)
                                 } else {
                                     egui::Stroke::new(1.0, KC_DIVIDER)
                                 };
-                                let text = egui::RichText::new(format!("{}\n{}", category.icon, category.label))
-                                    .size(12.0)
-                                    .color(if selected { KC_TEXT_1 } else { KC_TEXT_2 });
+                                let text = egui::RichText::new(format!(
+                                    "{}\n{}",
+                                    category.icon, category.label
+                                ))
+                                .size(12.0)
+                                .color(if selected {
+                                    KC_TEXT_1
+                                } else {
+                                    KC_TEXT_2
+                                });
                                 let btn = egui::Button::new(text)
                                     .fill(fill)
                                     .stroke(stroke)
                                     .corner_radius(egui::CornerRadius::same(14))
                                     .min_size(egui::vec2(86.0, 44.0));
-                                let resp = ui.add(btn).on_hover_text(format!("{} ({})", category.label, category.hotkey));
+                                let resp = ui.add(btn);
+                                let resp = if resp.has_focus() {
+                                    resp.highlight()
+                                } else {
+                                    resp
+                                };
+                                let hover = if selected {
+                                    format!(
+                                        "{} ({}) - selected. Click to toggle drawer.",
+                                        category.label, category.hotkey
+                                    )
+                                } else {
+                                    format!(
+                                        "{} ({}). Click to open tools.",
+                                        category.label, category.hotkey
+                                    )
+                                };
+                                resp.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::WidgetType::Button,
+                                        true,
+                                        selected || open,
+                                        format!(
+                                            "{} category, hotkey {}",
+                                            category.label, category.hotkey
+                                        ),
+                                    )
+                                });
+                                let resp = resp.on_hover_text(hover);
                                 if resp.clicked() {
                                     if active_subtool.open_category == Some(idx) {
                                         active_subtool.open_category = None;
                                     } else {
                                         active_subtool.open_category = Some(idx);
                                         // Pick first capable subtool in category for immediate use.
-                                        if let Some(&first) = category.subtools.iter().find(|s| s.is_active_capable()) {
+                                        if let Some(&first) =
+                                            category.subtools.iter().find(|s| s.is_active_capable())
+                                        {
                                             apply_subtool_selection(
                                                 first,
                                                 active_subtool,
@@ -1006,6 +1407,7 @@ fn draw_subtool_controls(
     current: SubTool,
     mut brush: Option<&mut BrushSettings>,
     selected_material: Option<&mut SelectedMaterial>,
+    feedback: &ToolFeedback,
 ) {
     ui.vertical(|ui| {
         let is_biome_paint = current == SubTool::PaintBiome;
@@ -1054,27 +1456,31 @@ fn draw_subtool_controls(
         if is_biome_paint {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new("Biome").color(KC_TEXT_3).small());
-                const BIOMES: [(&str, u8); 12] = [
-                    ("Grassland", 5),
-                    ("Forest", 6),
-                    ("Desert", 3),
-                    ("Savanna", 4),
-                    ("Taiga", 7),
-                    ("Tundra", 8),
-                    ("Rock", 9),
-                    ("Snow", 10),
-                    ("Beach", 2),
-                    ("River", 11),
-                    ("Shallow", 1),
-                    ("DeepOcean", 0),
-                ];
                 if let Some(brush) = brush.as_deref_mut() {
-                    for (name, id) in BIOMES {
+                    let active_biome = biome_name(brush.biome_id);
+                    ui.label(egui::RichText::new("Biome").color(KC_TEXT_3).small());
+                    ui.label(
+                        egui::RichText::new(format!("● {active_biome}"))
+                            .color(tool_ring_color(SubTool::PaintBiome))
+                            .strong()
+                            .small(),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "surface brush r{}",
+                            brush.radius.round() as u32
+                        ))
+                        .color(KC_TEXT_2)
+                        .small(),
+                    );
+                    ui.separator();
+                    for (name, id) in BIOME_OPTIONS {
                         let selected = brush.biome_id == id;
-                        let text = egui::RichText::new(name)
-                            .size(12.0)
-                            .color(if selected { KC_TEXT_1 } else { KC_TEXT_2 });
+                        let text = egui::RichText::new(name).size(12.0).color(if selected {
+                            KC_TEXT_1
+                        } else {
+                            KC_TEXT_2
+                        });
                         let btn = egui::Button::new(text)
                             .fill(if selected {
                                 egui::Color32::from_rgb(70, 130, 70)
@@ -1082,18 +1488,22 @@ fn draw_subtool_controls(
                                 KC_BG_SOFT.gamma_multiply(0.55)
                             })
                             .stroke(if selected {
-                                egui::Stroke::new(1.0, ACCENT)
+                                egui::Stroke::new(1.8, tool_ring_color(SubTool::PaintBiome))
                             } else {
                                 egui::Stroke::new(1.0, KC_DIVIDER)
                             })
                             .corner_radius(egui::CornerRadius::same(8));
-                        if ui.add(btn).clicked() {
+                        let resp = ui.add(btn).on_hover_text(format!(
+                            "Paint {name} biome{}",
+                            if selected { " (active)" } else { "" }
+                        ));
+                        if resp.clicked() {
                             brush.biome_id = id;
                         }
                     }
                 } else {
                     ui.label(
-                        egui::RichText::new("biome picker available in terrain mode")
+                        egui::RichText::new(format!("Biome: {} · terrain mode", biome_name(5)))
                             .color(KC_TEXT_3)
                             .small(),
                     );
@@ -1115,6 +1525,39 @@ fn draw_subtool_controls(
         if show_materials {
             ui.add_space(6.0);
             if let Some(selected_material) = selected_material {
+                let armed = matches!(
+                    current,
+                    SubTool::Water
+                        | SubTool::Sand
+                        | SubTool::Dirt
+                        | SubTool::Stone
+                        | SubTool::Lava
+                        | SubTool::Gas
+                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "◉ {}",
+                            material_armed_badge(armed, selected_material.mode)
+                        ))
+                        .color(if armed {
+                            tool_ring_color(current)
+                        } else {
+                            KC_TEXT_3
+                        })
+                        .strong()
+                        .small(),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} · {:.0}% strength",
+                            selected_material.material_name(),
+                            selected_material.strength * 100.0
+                        ))
+                        .color(KC_TEXT_2)
+                        .small(),
+                    );
+                });
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("Material").color(KC_TEXT_3).small());
                     ui.add(egui::Slider::new(&mut selected_material.size, 0.5..=16.0).text("size"));
@@ -1136,18 +1579,33 @@ fn draw_subtool_controls(
                                 KC_BG_SOFT.gamma_multiply(0.55)
                             })
                             .stroke(if selected {
-                                egui::Stroke::new(1.0, ACCENT)
+                                egui::Stroke::new(1.6, tool_ring_color(current))
                             } else {
                                 egui::Stroke::new(1.0, KC_DIVIDER)
                             })
                             .corner_radius(egui::CornerRadius::same(8));
-                        if ui.add(btn).clicked() {
+                        let resp = ui.add(btn).on_hover_text(format!(
+                            "{} material paint{}",
+                            mode.label(),
+                            if selected { " (active)" } else { "" }
+                        ));
+                        if resp.clicked() {
                             selected_material.mode = mode;
                         }
                     }
                 });
                 ui.add_space(4.0);
                 material_brush_ui::draw_material_swatches_compact(ui, selected_material);
+                if feedback.stroke_count > 0 && feedback.last_subtool == Some(current) {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Last stroke #{}: {}",
+                            feedback.stroke_count, feedback.last_message
+                        ))
+                        .color(tool_ring_color(current))
+                        .small(),
+                    );
+                }
             } else {
                 ui.label(
                     egui::RichText::new("Material palette unavailable in this build.")
@@ -1158,35 +1616,61 @@ fn draw_subtool_controls(
         }
 
         ui.add_space(4.0);
-        let hint = match current {
+        let hint: String = match current {
             SubTool::Meteor
             | SubTool::Flood
             | SubTool::Quake
             | SubTool::Storm
             | SubTool::Wildfire
-            | SubTool::Plague => "Click terrain to trigger disaster",
-            SubTool::Water | SubTool::Sand | SubTool::Dirt | SubTool::Stone | SubTool::Lava | SubTool::Gas => {
-                "Click/drag terrain to paint material (Drop/Replace/Fill/Erase)"
+            | SubTool::Plague => "Click terrain to trigger disaster".to_string(),
+            SubTool::Water
+            | SubTool::Sand
+            | SubTool::Dirt
+            | SubTool::Stone
+            | SubTool::Lava
+            | SubTool::Gas => {
+                "Click/drag terrain to paint material (Drop/Replace/Fill/Erase)".to_string()
             }
-            SubTool::WaterSource => "Click terrain to place a water source emitter (fills basin toward target)",
-            SubTool::WaterSink => "Click terrain to place a water sink emitter (drains basin toward target)",
-            SubTool::Raise | SubTool::Lower | SubTool::Flatten | SubTool::PaintBiome => {
-                "Click/drag terrain to sculpt"
+            SubTool::WaterSource => {
+                "Click terrain to place a water source emitter (fills basin toward target)"
+                    .to_string()
             }
-            SubTool::Road | SubTool::Trail | SubTool::Highway | SubTool::Bridge => "Drag to place route",
-            SubTool::SpawnOrganism | SubTool::SpawnHerd => "Click terrain to spawn",
+            SubTool::WaterSink => {
+                "Click terrain to place a water sink emitter (drains basin toward target)"
+                    .to_string()
+            }
+            SubTool::Raise
+            | SubTool::Lower
+            | SubTool::Flatten
+            | SubTool::Smooth
+            | SubTool::PaintBiome => {
+                if feedback.stroke_count > 0 {
+                    return format!(
+                        "Sculpt · {} strokes · Δ{:+.1} · r{}",
+                        feedback.stroke_count,
+                        feedback.terraform_delta,
+                        brush.as_ref().map_or(0, |b| b.radius.round() as u32)
+                    );
+                }
+                "Click/drag terrain to sculpt".to_string()
+            }
+            SubTool::Road | SubTool::Trail | SubTool::Highway | SubTool::Bridge => {
+                "Drag to place route".to_string()
+            }
+            SubTool::SpawnOrganism | SubTool::SpawnHerd => "Click terrain to spawn".to_string(),
             SubTool::House
             | SubTool::Farm
             | SubTool::Workshop
             | SubTool::Market
             | SubTool::Wall
             | SubTool::Tower
-            | SubTool::Monument => "Click terrain to place",
-            SubTool::Kill => "Click actor to remove",
-            SubTool::Select | SubTool::Inspect => "Click entity to inspect",
-            _ => "Select an active tool to affect the world",
+            | SubTool::Monument => "Click terrain to place".to_string(),
+            SubTool::Kill => "Click actor to remove".to_string(),
+            SubTool::Select | SubTool::Inspect => "Click entity to inspect".to_string(),
+            _ => "Select an active tool to affect the world".to_string(),
         };
-        ui.label(egui::RichText::new(hint).color(KC_TEXT_3).small());
+        ui.label(egui::RichText::new(&hint).color(KC_TEXT_3).small());
+        hint
     });
 }
 
@@ -2054,6 +2538,84 @@ mod tests {
             differ,
             "active must differ from hover-only on at least one RGB channel"
         );
+    }
+
+    #[test]
+    fn tool_feedback_records_terraform_strokes_and_resets_on_subtool_change() {
+        let mut feedback = ToolFeedback::default();
+        let first = feedback.record_terraform(SubTool::Raise, 1.5, 18.0);
+        assert_eq!(feedback.stroke_count, 1);
+        assert!((feedback.terraform_delta - 1.5).abs() < 1e-5);
+        assert!(first.contains("Raise stroke #1"));
+        assert!(first.contains("Δ+1.5"));
+        assert!(first.contains("r18"));
+
+        let second = feedback.record_terraform(SubTool::Raise, -2.0, 18.0);
+        assert_eq!(feedback.stroke_count, 2);
+        assert!((feedback.terraform_delta + 0.5).abs() < 1e-5);
+        assert!(second.contains("Δ-0.5"));
+
+        feedback.record_terraform(SubTool::Lower, -1.0, 12.0);
+        assert_eq!(feedback.stroke_count, 1);
+        assert!((feedback.terraform_delta + 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn tool_feedback_records_emitters_and_resets_session() {
+        let mut feedback = ToolFeedback::default();
+        let msg = feedback.record_emitter(SubTool::WaterSource, 24.0, 6);
+        assert_eq!(feedback.emitter_count, 1);
+        assert_eq!(feedback.emitter_radius_m, 24.0);
+        assert_eq!(feedback.emitter_flow_rate, 6);
+        assert!(msg.contains("Source placed (1 total)"));
+        assert!(msg.contains("r24m"));
+        assert!(msg.contains("flow 6/tick"));
+
+        feedback.record_emitter(SubTool::WaterSink, 24.0, 4);
+        assert_eq!(feedback.emitter_count, 2);
+        assert_eq!(feedback.emitter_flow_rate, 4);
+        feedback.reset_emitters();
+        assert_eq!(feedback.emitter_count, 0);
+        assert_eq!(feedback.emitter_flow_rate, 0);
+        assert_eq!(feedback.emitter_radius_m, 0.0);
+    }
+
+    #[test]
+    fn armed_status_and_badges_report_active_tool_state() {
+        let brush = BrushSettings::default();
+        let status = armed_status_line(SubTool::Raise, Some(&brush), None);
+        assert!(status.contains("Raise"));
+        assert!(status.contains(&format!("str {:.0}%", brush.strength * 100.0)));
+        assert_eq!(
+            material_armed_badge(true, material_brush_ui::MaterialPaintMode::AdditiveDrop),
+            "ARMED · Drop"
+        );
+        assert_eq!(
+            material_armed_badge(false, material_brush_ui::MaterialPaintMode::AdditiveDrop),
+            "IDLE"
+        );
+        assert_ne!(
+            tool_ring_color(SubTool::Raise),
+            tool_ring_color(SubTool::Lower)
+        );
+        assert_eq!(
+            material_stamp_feedback(
+                material_brush_ui::MaterialPaintMode::AdditiveDrop,
+                "Water",
+                12
+            ),
+            "Drop Water: 12 voxels"
+        );
+    }
+
+    #[test]
+    fn god_action_toast_brief_lifetime_is_shorter_than_full() {
+        assert!(GOD_ACTION_TOAST_BRIEF_SECS > 0.0);
+        assert!(GOD_ACTION_TOAST_BRIEF_SECS < GOD_ACTION_TOAST_DURATION_SECS);
+        let mut toast = GodActionToast::default();
+        toast.show_brief("Source placed");
+        assert!(toast.visible());
+        assert!((toast.ttl_secs - GOD_ACTION_TOAST_BRIEF_SECS).abs() < 1e-5);
     }
 
     #[test]

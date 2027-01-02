@@ -45,7 +45,6 @@ use civ_voxel::material::{MaterialDef, MaterialRegistry, Phase, WATER};
 use civ_voxel::MaterialId;
 
 use crate::live_stream::ServerBridge;
-use crate::spawn_tools::select_action_binding;
 use crate::ui_theme;
 
 /// Player-facing material families shown as collapsible sections in the palette.
@@ -228,6 +227,36 @@ impl SelectedMaterial {
     pub fn clamped_size(&self) -> f32 {
         self.size.clamp(BRUSH_RADIUS_MIN, BRUSH_RADIUS_MAX)
     }
+
+    /// Player-facing name of the currently selected material.
+    #[must_use]
+    pub fn material_name(&self) -> &'static str {
+        MaterialRegistry::standard()
+            .get(self.material)
+            .map(|m| m.name)
+            .unwrap_or("—")
+    }
+}
+
+/// Color-coded armed badge for the material brush drawer / palette header.
+#[must_use]
+pub fn armed_badge(armed: bool, mode: MaterialPaintMode) -> &'static str {
+    if armed {
+        match mode {
+            MaterialPaintMode::AdditiveDrop => "ARMED · DROP",
+            MaterialPaintMode::Replace => "ARMED · REPLACE",
+            MaterialPaintMode::Fill => "ARMED · FILL",
+            MaterialPaintMode::Erase => "ARMED · ERASE",
+        }
+    } else {
+        "IDLE"
+    }
+}
+
+/// Format a material brush stamp action for HUD feedback.
+#[must_use]
+pub fn stamp_action_text(mode: MaterialPaintMode, material: &str, voxels: u32) -> String {
+    format!("{} {material}: {voxels} voxels", mode.label())
 }
 
 /// Whether the Material tool is the active tool (HUD-controlled gate).
@@ -553,7 +582,11 @@ pub fn draw_material_swatches_compact(ui: &mut egui::Ui, selected: &mut Selected
         .unwrap_or("—");
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Material").color(ui_theme::DIM).small());
-        ui.label(egui::RichText::new(active_name).strong().color(ui_theme::ACCENT_HI));
+        ui.label(
+            egui::RichText::new(active_name)
+                .strong()
+                .color(ui_theme::ACCENT_HI),
+        );
     });
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
@@ -562,10 +595,15 @@ pub fn draw_material_swatches_compact(ui: &mut egui::Ui, selected: &mut Selected
             if mats.is_empty() {
                 continue;
             }
-            ui.label(egui::RichText::new(family.label()).small().color(family.accent()));
+            ui.label(
+                egui::RichText::new(family.label())
+                    .small()
+                    .color(family.accent()),
+            );
             for def in mats {
                 let is_selected = selected.material == def.id;
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+                let (rect, resp) =
+                    ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
                 let resp = resp.on_hover_text(def.name);
                 if resp.clicked() {
                     selected.material = def.id;
@@ -599,7 +637,7 @@ fn palette_panel_body(
     selected: &mut SelectedMaterial,
     live: bool,
 ) {
-    palette_header(ui, active_name, armed);
+    palette_header(ui, active_name, armed, selected.mode);
     ui.add_space(4.0);
     if live {
         ui.label("Terraform: click to stamp a solid disk, one voxel layer.");
@@ -626,7 +664,7 @@ fn palette_panel_body(
 }
 
 /// Header row: title, active material name, and armed/idle status pill.
-fn palette_header(ui: &mut egui::Ui, active_name: &str, armed: bool) {
+fn palette_header(ui: &mut egui::Ui, active_name: &str, armed: bool, mode: MaterialPaintMode) {
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("\u{1f3a8} Paint")
@@ -635,7 +673,7 @@ fn palette_header(ui: &mut egui::Ui, active_name: &str, armed: bool) {
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let (txt, col) = if armed {
-                ("ARMED", ui_theme::GREEN)
+                (armed_badge(true, mode), ui_theme::GREEN)
             } else {
                 ("idle", ui_theme::DIM)
             };
@@ -779,13 +817,15 @@ fn paint_into_voxel_grid(
     marker: Res<crate::spawn_tools::CursorMarker>,
     over_ui: Res<crate::spawn_tools::PointerOverUi>,
     mut sim: ResMut<crate::voxel_sim::VoxelSimState>,
+    mut feedback: Option<ResMut<crate::game_ui::ToolFeedback>>,
     bridge: Option<Res<ServerBridge>>,
     mode: Option<Res<crate::AttachMode>>,
 ) {
     if crate::spawn_tools::server_tools_active(mode.as_deref(), bridge.is_some()) {
         return;
     }
-    let paint_pressed = select_action_binding(settings.as_deref()).is_pressed(&keys, &buttons);
+    let paint_pressed =
+        crate::spawn_tools::select_action_binding(settings.as_deref()).is_pressed(&keys, &buttons);
     if !armed.0 || over_ui.0 || !paint_pressed {
         return;
     }
@@ -793,7 +833,8 @@ fn paint_into_voxel_grid(
         return;
     };
     let salt = sim.tick;
-    stamp_sphere(
+    let before = count_non_air(&sim.grid);
+    let written = stamp_sphere(
         &mut sim.grid,
         centre,
         selected.clamped_size(),
@@ -802,6 +843,45 @@ fn paint_into_voxel_grid(
         selected.material,
         salt,
     );
+    let after = count_non_air(&sim.grid);
+    if let Some(feedback) = feedback.as_deref_mut() {
+        let sub = material_subtool_for(selected.material);
+        let voxels = written.max(after.abs_diff(before) as u32);
+        feedback.last_voxels = voxels;
+        let msg = stamp_action_text(selected.mode, selected.material_name(), voxels);
+        feedback.record_stroke(sub, msg);
+    }
+}
+
+/// Count non-air voxels in the grid for stamp action feedback.
+#[cfg(feature = "voxel")]
+fn count_non_air(grid: &civ_voxel::fluid_ca::CaGrid) -> u32 {
+    let mut total = 0u32;
+    for z in 0..grid.dims[2] {
+        for y in 0..grid.dims[1] {
+            for x in 0..grid.dims[0] {
+                if grid.get(x, y, z) != AIR {
+                    total += 1;
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Map the painted material back to its Material sub-tool for HUD feedback.
+#[cfg(feature = "voxel")]
+fn material_subtool_for(material: MaterialId) -> crate::tool_categories::SubTool {
+    use crate::tool_categories::SubTool;
+    match MaterialRegistry::standard().get(material).map(|d| d.name) {
+        Some("Water") => SubTool::Water,
+        Some("Sand") => SubTool::Sand,
+        Some("Dirt") => SubTool::Dirt,
+        Some("Stone") => SubTool::Stone,
+        Some("Lava") => SubTool::Lava,
+        Some("Steam") => SubTool::Gas,
+        _ => SubTool::Water,
+    }
 }
 
 /// Write a spherical brush of `material` into `grid` centred on `centre`.
@@ -819,7 +899,7 @@ fn stamp_sphere(
     mode: MaterialPaintMode,
     material: MaterialId,
     salt: u64,
-) {
+) -> u32 {
     let r = radius.max(0.0);
     let r2 = r * r;
     let cx = centre.x.round() as i64;
@@ -831,6 +911,7 @@ fn stamp_sphere(
         .get(material)
         .map_or(20, |def| def.temperature);
     let add_mode = matches!(mode, MaterialPaintMode::AdditiveDrop);
+    let mut written = 0u32;
     for dz in -ri..=ri {
         for dx in -ri..=ri {
             let xz2 = dx * dx + dz * dz;
@@ -862,9 +943,11 @@ fn stamp_sphere(
                 };
                 let write_temp = if write_mat == AIR { 20 } else { material_temp };
                 grid.set_with_temp(x as usize, y as usize, z as usize, write_mat, write_temp);
+                written += 1;
             }
         }
     }
+    written
 }
 
 /// Stable `0.0..1.0` dither value for a voxel coordinate (feather brushes).
@@ -920,83 +1003,76 @@ fn paint_material_into_active_field(
         let Some(mesh) = meshes.get_mut(&mesh3d.0) else {
             continue;
         };
-        crate::terrain::mutate_active_field_dirty_rect(
-            centre.x,
-            centre.z,
-            radius,
-            mesh,
-            |field| {
-                let Some((cx, cz)) = field.world_to_cell(centre.x, centre.z) else {
-                    return;
-                };
-                let cell = field.world_size / (field.grid.saturating_sub(1).max(1) as f32);
-                let r_cells = (radius / cell).ceil().max(1.0) as i32;
-                let target_level = field.height_at(cx, cz);
-                for dz in -r_cells..=r_cells {
-                    for dx in -r_cells..=r_cells {
-                        let x = cx as i32 + dx;
-                        let z = cz as i32 + dz;
-                        if x < 0 || z < 0 || x >= field.grid as i32 || z >= field.grid as i32 {
+        crate::terrain::mutate_active_field_dirty_rect(centre.x, centre.z, radius, mesh, |field| {
+            let Some((cx, cz)) = field.world_to_cell(centre.x, centre.z) else {
+                return;
+            };
+            let cell = field.world_size / (field.grid.saturating_sub(1).max(1) as f32);
+            let r_cells = (radius / cell).ceil().max(1.0) as i32;
+            let target_level = field.height_at(cx, cz);
+            for dz in -r_cells..=r_cells {
+                for dx in -r_cells..=r_cells {
+                    let x = cx as i32 + dx;
+                    let z = cz as i32 + dz;
+                    if x < 0 || z < 0 || x >= field.grid as i32 || z >= field.grid as i32 {
+                        continue;
+                    }
+                    let (x, z) = (x as usize, z as usize);
+                    let wx = x as f32 * cell - field.world_size * 0.5;
+                    let wz = z as f32 * cell - field.world_size * 0.5;
+                    let dist = ((wx - centre.x).powi(2) + (wz - centre.z).powi(2)).sqrt();
+                    if dist > radius {
+                        continue;
+                    }
+                    let w = (1.0 - (dist / radius.max(0.001))).clamp(0.0, 1.0);
+                    if strength < 1.0 {
+                        let h = ((x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                            ^ (z as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+                            ^ (selected.material.0 as u64).wrapping_mul(0x1656_67B1_9E37_79F9))
+                            >> 11;
+                        let p = (h as f32) / ((1u64 << 53) as f32);
+                        if p > strength {
                             continue;
                         }
-                        let (x, z) = (x as usize, z as usize);
-                        let wx = x as f32 * cell - field.world_size * 0.5;
-                        let wz = z as f32 * cell - field.world_size * 0.5;
-                        let dist = ((wx - centre.x).powi(2) + (wz - centre.z).powi(2)).sqrt();
-                        if dist > radius {
-                            continue;
+                    }
+                    match mode {
+                        MaterialPaintMode::Erase => {
+                            // Erase lowers and resets to Rock/Grassland (never DeepOcean 0).
+                            let reset = if field.height_at(x, z) > field.water_level + 1.0 {
+                                5
+                            } else {
+                                9
+                            };
+                            field.set_biome(x, z, reset);
+                            field.add_height(x, z, -1.2 * strength * w);
                         }
-                        let w = (1.0 - (dist / radius.max(0.001))).clamp(0.0, 1.0);
-                        if strength < 1.0 {
-                            let h = ((x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                                ^ (z as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
-                                ^ (selected.material.0 as u64).wrapping_mul(0x1656_67B1_9E37_79F9))
-                                >> 11;
-                            let p = (h as f32) / ((1u64 << 53) as f32);
-                            if p > strength {
-                                continue;
+                        MaterialPaintMode::Replace => {
+                            // Replace tints biome without height change.
+                            field.set_biome(x, z, biome);
+                        }
+                        MaterialPaintMode::Fill => {
+                            // Fill levels depressions toward local target.
+                            let h = field.height_at(x, z);
+                            if h < target_level {
+                                let dh = ((target_level - h) * 0.35 * w).clamp(0.0, 1.5 * strength);
+                                field.add_height(x, z, dh);
                             }
+                            field.set_biome(x, z, biome);
                         }
-                        match mode {
-                            MaterialPaintMode::Erase => {
-                                // Erase lowers and resets to Rock/Grassland (never DeepOcean 0).
-                                let reset = if field.height_at(x, z) > field.water_level + 1.0 {
-                                    5
-                                } else {
-                                    9
-                                };
-                                field.set_biome(x, z, reset);
+                        MaterialPaintMode::AdditiveDrop => {
+                            // Drop: piles +1.5m solids/powders, or carves/pools -1.2m Water (biome 1/11).
+                            if is_water {
+                                field.set_biome(x, z, if w > 0.5 { 1 } else { 11 });
                                 field.add_height(x, z, -1.2 * strength * w);
-                            }
-                            MaterialPaintMode::Replace => {
-                                // Replace tints biome without height change.
+                            } else {
                                 field.set_biome(x, z, biome);
-                            }
-                            MaterialPaintMode::Fill => {
-                                // Fill levels depressions toward local target.
-                                let h = field.height_at(x, z);
-                                if h < target_level {
-                                    let dh = ((target_level - h) * 0.35 * w)
-                                        .clamp(0.0, 1.5 * strength);
-                                    field.add_height(x, z, dh);
-                                }
-                                field.set_biome(x, z, biome);
-                            }
-                            MaterialPaintMode::AdditiveDrop => {
-                                // Drop: piles +1.5m solids/powders, or carves/pools -1.2m Water (biome 1/11).
-                                if is_water {
-                                    field.set_biome(x, z, if w > 0.5 { 1 } else { 11 });
-                                    field.add_height(x, z, -1.2 * strength * w);
-                                } else {
-                                    field.set_biome(x, z, biome);
-                                    field.add_height(x, z, 1.5 * strength * w);
-                                }
+                                field.add_height(x, z, 1.5 * strength * w);
                             }
                         }
                     }
                 }
-            },
-        );
+            }
+        });
     }
 }
 

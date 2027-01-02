@@ -67,6 +67,7 @@ pub enum SubTool {
     Raise,
     Lower,
     Flatten,
+    Smooth,
     PaintBiome,
     // Material paint
     Water,
@@ -114,7 +115,7 @@ impl SubTool {
             Trail => Some(SpawnTool::Trail),
             Highway => Some(SpawnTool::Highway),
             Bridge => Some(SpawnTool::Bridge),
-            Raise | Lower | Flatten | PaintBiome => Some(SpawnTool::Terraform),
+            Raise | Lower | Flatten | Smooth | PaintBiome => Some(SpawnTool::Terraform),
             // Kill despawns an actor; the env disasters are handled by
             // `disaster_tools` (they mutate the voxel world, not actors), so they
             // intentionally have NO actor-side SpawnTool — `is_active_capable`
@@ -155,6 +156,7 @@ impl SubTool {
             SubTool::Raise => BrushOp::Raise,
             SubTool::Lower => BrushOp::Lower,
             SubTool::Flatten => BrushOp::Flatten,
+            SubTool::Smooth => BrushOp::Smooth,
             SubTool::PaintBiome => BrushOp::DropBiome,
             _ => return None,
         })
@@ -221,6 +223,7 @@ impl SubTool {
             Raise => "\u{2b06}",
             Lower => "\u{2b07}",
             Flatten => "\u{1f7f0}",
+            Smooth => "\u{1f9e4}",
             PaintBiome => "\u{1f3a8}",
             Water => "\u{1f4a7}",
             Sand => "\u{1f3d6}",
@@ -272,6 +275,7 @@ impl SubTool {
             Raise => "Raise",
             Lower => "Lower",
             Flatten => "Flatten",
+            Smooth => "Smooth",
             PaintBiome => "Biome",
             Water => "Water",
             Sand => "Sand",
@@ -301,6 +305,25 @@ impl SubTool {
     /// `disaster_tools` (which has no `SpawnTool` but is still fully active).
     pub fn is_active_capable(self) -> bool {
         self.spawn_tool().is_some() || self.is_disaster() || self.is_hydrology_emitter()
+    }
+
+    /// Short player-facing action hint shown in the armed HUD status line.
+    #[must_use]
+    pub fn hint(self) -> &'static str {
+        match self {
+            Select | Inspect => "Click entity to inspect",
+            Kill => "Click actor to remove",
+            Raise | Lower | Flatten | Smooth | PaintBiome => "Click/drag terrain to sculpt",
+            Water | Sand | Dirt | Stone | Lava | Gas => "Click/drag terrain to paint material",
+            WaterSource | WaterSink => "Click terrain to place emitter",
+            Meteor | Flood | Quake | Storm | Wildfire | Plague => {
+                "Click terrain to trigger disaster"
+            }
+            Road | Trail | Highway | Bridge => "Drag to place route",
+            SpawnOrganism | SpawnHerd => "Click terrain to spawn",
+            House | Farm | Workshop | Market | Wall | Tower | Monument => "Click terrain to place",
+            _ => "Select an active tool to affect the world",
+        }
     }
 }
 
@@ -357,7 +380,7 @@ pub const CATEGORIES: &[Category] = &[
         label: "Terrain/Sculpt",
         hotkey: "\u{21e7}1",
         accent: ui_theme::GOLD,
-        subtools: &[Raise, Lower, Flatten, PaintBiome],
+        subtools: &[Raise, Lower, Flatten, Smooth, PaintBiome],
     },
     Category {
         icon: "\u{1f4a7}",
@@ -392,7 +415,9 @@ pub const CATEGORIES: &[Category] = &[
         label: "Physics/Powder",
         hotkey: "\u{21e7}6",
         accent: ui_theme::RED,
-        subtools: &[Sand, Dirt, Stone, Lava, Meteor, Quake, Storm, Wildfire, Plague],
+        subtools: &[
+            Sand, Dirt, Stone, Lava, Meteor, Quake, Storm, Wildfire, Plague,
+        ],
     },
     Category {
         icon: "\u{1f50d}",
@@ -464,7 +489,11 @@ mod tests {
     #[test]
     fn taxonomy_is_rich() {
         assert_eq!(CATEGORIES.len(), 7, "expected 7 toolbar categories");
-        assert!(subtool_count() >= 30, "expected >=30 sub-tools, got {}", subtool_count());
+        assert!(
+            subtool_count() >= 30,
+            "expected >=30 sub-tools, got {}",
+            subtool_count()
+        );
         let labels: Vec<_> = CATEGORIES.iter().map(|c| c.label).collect();
         assert_eq!(
             labels,
@@ -518,7 +547,10 @@ mod tests {
             SubTool::Wall.building_kind(),
             Some(crate::spawn_tools::BuildingSpawnKind::Barracks)
         );
-        assert_eq!(SubTool::Raise.brush_op(), Some(crate::terraform_brush::BrushOp::Raise));
+        assert_eq!(
+            SubTool::Raise.brush_op(),
+            Some(crate::terraform_brush::BrushOp::Raise)
+        );
     }
 
     #[test]

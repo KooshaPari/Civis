@@ -124,7 +124,7 @@ fn spawn_water_surface(
     radius: f32,
 ) -> Entity {
     let (base, emissive) = match kind {
-        EmitterKind::Source => (Color::srgba(0.18, 0.62, 0.95, 0.42), LinearRgba::rgb(0.02, 0.10, 0.18)),
+        EmitterKind::Source => (Color::srgba(0.24, 0.72, 0.98, 0.52), LinearRgba::rgb(0.03, 0.14, 0.24)),
         EmitterKind::Sink => (Color::srgba(0.95, 0.55, 0.20, 0.28), LinearRgba::rgb(0.12, 0.05, 0.01)),
     };
     let mesh = meshes.add(Circle::new(radius));
@@ -132,9 +132,9 @@ fn spawn_water_surface(
         base_color: base,
         emissive,
         alpha_mode: AlphaMode::Blend,
-        perceptual_roughness: 0.08,
+        perceptual_roughness: 0.045,
         metallic: 0.0,
-        reflectance: 0.35,
+        reflectance: 0.80,
         double_sided: true,
         cull_mode: None,
         unlit: false,

@@ -503,9 +503,12 @@ fn spawn_sandbox_water(
         SandboxTerrain(SandboxTerrainKind::Water),
         Mesh3d(meshes.add(Cuboid::new(world_size, 0.2, world_size))),
         MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgba(0.12, 0.35, 0.62, 0.55),
+            // Luminous shallow-water azure, distinct from sand and grass.
+            base_color: Color::srgba(0.14, 0.50, 0.78, 0.68),
             alpha_mode: AlphaMode::Blend,
-            perceptual_roughness: 0.2,
+            perceptual_roughness: 0.05,
+            reflectance: 0.78,
+            metallic: 0.0,
             ..default()
         })),
         // Exact bounds; slightly below sea level to avoid z-fighting or gaps.
@@ -520,9 +523,10 @@ fn spawn_sandbox_water(
         SandboxTerrain(SandboxTerrainKind::Water),
         Mesh3d(meshes.add(Cuboid::new(horizon, 0.18, horizon))),
         MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgba(0.07, 0.24, 0.52, 0.92),
-            perceptual_roughness: 0.06,
-            reflectance: 0.7,
+            // Sunlit deep-water blue with crisp sky reflections to the horizon.
+            base_color: Color::srgba(0.10, 0.38, 0.68, 0.96),
+            perceptual_roughness: 0.04,
+            reflectance: 0.85,
             metallic: 0.0,
             ..default()
         })),

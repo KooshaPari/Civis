@@ -11,6 +11,7 @@
 mod tests {
     use bevy::app::{App, ScheduleRunnerPlugin};
     use bevy::ecs::message::Messages;
+    use bevy::input::InputSystems;
     use bevy::input::mouse::{MouseMotion, MouseWheel};
     use bevy::prelude::*;
     use std::time::Duration;
@@ -40,6 +41,7 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(ScheduleRunnerPlugin::run_once())
             .insert_resource(Time::<()>::default())
+            .insert_resource(PendingInput::default())
             .insert_resource(ButtonInput::<KeyCode>::default())
             .insert_resource(ButtonInput::<MouseButton>::default())
             .insert_resource(ActiveTool::default())
@@ -52,21 +54,42 @@ mod tests {
             .init_resource::<CameraRig>()
             .init_resource::<SelectedEntity>()
             .init_resource::<DirectControlPin>();
+        // Production systems read ButtonInput in PreUpdate/Update after Bevy's
+        // input clearing. Register synthetic-input application at the same point.
+        app.add_systems(
+            PreUpdate,
+            apply_pending_input.after(InputSystems),
+        );
         app
     }
 
-    fn press_mouse(app: &mut App, button: MouseButton) {
-        let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+    #[derive(Resource, Default)]
+    struct PendingInput {
+        mouse_button: Option<MouseButton>,
+        keys: Vec<KeyCode>,
+    }
+
+    fn apply_pending_input(
+        pending: Res<PendingInput>,
+        mut mouse: ResMut<ButtonInput<MouseButton>>,
+        mut keys: ResMut<ButtonInput<KeyCode>>,
+    ) {
         mouse.reset_all();
-        mouse.press(button);
+        if let Some(button) = pending.mouse_button {
+            mouse.press(button);
+        }
+        keys.reset_all();
+        for &key in &pending.keys {
+            keys.press(key);
+        }
+    }
+
+    fn press_mouse(app: &mut App, button: MouseButton) {
+        app.world_mut().resource_mut::<PendingInput>().mouse_button = Some(button);
     }
 
     fn press_keys(app: &mut App, keys: &[KeyCode]) {
-        let mut input = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-        input.reset_all();
-        for &key in keys {
-            input.press(key);
-        }
+        app.world_mut().resource_mut::<PendingInput>().keys = keys.to_vec();
     }
 
     fn advance(app: &mut App, dt: f32) {

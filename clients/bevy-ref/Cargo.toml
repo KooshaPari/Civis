@@ -206,6 +206,13 @@ required-features = ["bevy", "client-bins"]
 test = false
 bench = false
 
+[[bin]]
+name = "offscreen_e2e"
+path = "src/bin/offscreen_e2e.rs"
+required-features = ["bevy", "egui", "client-bins"]
+test = false
+bench = false
+
 [package.metadata.cargo-machete]
 # bevy_rapier3d and civ-diplomacy are optional deps gated behind the `bevy`
 # and `rapier` features; machete's grep-based scan can't see `dep:` usage

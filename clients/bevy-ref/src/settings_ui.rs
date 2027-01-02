@@ -889,6 +889,14 @@ fn parse_key_token(token: &str) -> Option<KeyCode> {
         "Numpad7" => Some(KeyCode::Numpad7),
         "Numpad8" => Some(KeyCode::Numpad8),
         "Numpad9" => Some(KeyCode::Numpad9),
+        "NumpadAdd" => Some(KeyCode::NumpadAdd),
+        "NumpadSubtract" => Some(KeyCode::NumpadSubtract),
+        "NumpadMultiply" => Some(KeyCode::NumpadMultiply),
+        "NumpadDivide" => Some(KeyCode::NumpadDivide),
+        "NumpadDecimal" => Some(KeyCode::NumpadDecimal),
+        "NumpadEnter" => Some(KeyCode::NumpadEnter),
+        "NumpadEqual" => Some(KeyCode::NumpadEqual),
+        "NumpadComma" => Some(KeyCode::NumpadComma),
         "NumLock" => Some(KeyCode::NumLock),
         _ => None,
     }
@@ -1264,8 +1272,14 @@ impl Plugin for SettingsPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(GameSettings::load())
             .insert_resource(KeybindCaptureState::default())
-            .add_systems(Update, (open_settings_for_autoshot, toggle_settings_panel))
-            .add_systems(Update, capture_keybind_input)
+            .add_systems(
+                Update,
+                (
+                    (open_settings_for_autoshot, toggle_settings_panel)
+                        .after(capture_keybind_input),
+                    capture_keybind_input,
+                ),
+            )
             .add_systems(EguiPrimaryContextPass, draw_settings_panel);
         #[cfg(feature = "audio")]
         app.add_systems(Update, sync_audio_settings);
@@ -1312,7 +1326,10 @@ fn toggle_settings_panel(
             cancel_keybind_capture(&mut capture);
         }
     }
-    if settings.open && settings.action_just_pressed(ACTION_CLOSE_PANEL, &keys, &mouse_buttons) {
+    if settings.open
+        && capture.pending_action.is_none()
+        && settings.action_just_pressed(ACTION_CLOSE_PANEL, &keys, &mouse_buttons)
+    {
         settings.open = false;
         cancel_keybind_capture(&mut capture);
         settings.save();
@@ -1640,6 +1657,12 @@ fn draw_footer(
                 ui_theme::PillVariant::Secondary,
                 egui::vec2(96.0, 34.0),
             )
+            .on_hover_text(format!(
+                "Close settings ({})",
+                settings
+                    .key_for(ACTION_CLOSE_PANEL)
+                    .map_or_else(|| "unbound".to_string(), |binding| binding.label())
+            ))
             .clicked()
             {
                 *open = false;

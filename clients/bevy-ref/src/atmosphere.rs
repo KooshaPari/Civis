@@ -333,7 +333,7 @@ fn sun_direction_and_daylight(t: f32) -> (Vec3, f32) {
 
 fn noon_sun_illuminance(daylight: f32) -> f32 {
     if daylight > 0.1 {
-        32_000.0 * daylight.max(0.20)
+        15_000.0 * daylight.max(0.20)
     } else {
         200.0
     }

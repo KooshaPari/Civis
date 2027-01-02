@@ -236,11 +236,25 @@ impl SelectedMaterial {
 #[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MaterialPaintArmed(pub bool);
 
-/// Whether the palette panel is shown (toggled by the HUD; default on).
+/// Whether the standalone palette window is shown.
+///
+/// Default is closed because the bottom dock drawer owns material selection.
+/// The floating window is a legacy fallback and should not compete with the dock.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MaterialPaletteOpen(pub bool);
 
 impl Default for MaterialPaletteOpen {
+    fn default() -> Self {
+        Self(false)
+    }
+}
+
+/// When true, material selection is owned by the bottom dock drawer and the
+/// standalone floating Material Brush window stays hidden.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaterialBrushDocked(pub bool);
+
+impl Default for MaterialBrushDocked {
     fn default() -> Self {
         Self(true)
     }
@@ -271,6 +285,7 @@ impl Plugin for MaterialBrushPlugin {
         app.init_resource::<SelectedMaterial>()
             .init_resource::<MaterialPaintArmed>()
             .init_resource::<MaterialPaletteOpen>()
+            .init_resource::<MaterialBrushDocked>()
             .add_systems(
                 Update,
                 (sync_paint_armed_from_tool, close_brush_for_autoshot),
@@ -292,15 +307,15 @@ impl Plugin for MaterialBrushPlugin {
     }
 }
 
-/// Arm the material brush exactly while `SpawnTool::Terraform` is the active
-/// tool, so selecting the material sub-tools flips on `MaterialPaintArmed` and
-/// any other tool flips it off. Keeps the paint gate in sync with the HUD
-/// palette without the paint system needing to know about the tool enum.
+/// Arm the material brush only while the active tool is the material paint tool.
+///
+/// This must NOT arm during general Terraform sculpting; Terraform and material
+/// paint are mutually exclusive tool modes.
 fn sync_paint_armed_from_tool(
     active: Res<crate::spawn_tools::ActiveTool>,
     mut armed: ResMut<MaterialPaintArmed>,
 ) {
-    let want = active.tool == crate::spawn_tools::SpawnTool::Terraform;
+    let want = active.tool == crate::spawn_tools::SpawnTool::PaintMaterial;
     if armed.0 != want {
         armed.0 = want;
     }
@@ -470,12 +485,15 @@ fn paint_gas_wisp(painter: &egui::Painter, rect: egui::Rect, seed: u32) {
 fn material_palette_panel(
     mut contexts: bevy_egui::EguiContexts,
     open: Res<MaterialPaletteOpen>,
+    docked: Res<MaterialBrushDocked>,
     armed: Res<MaterialPaintArmed>,
     mut selected: ResMut<SelectedMaterial>,
     bridge: Option<Res<ServerBridge>>,
     mode: Option<Res<crate::AttachMode>>,
 ) {
-    if !open.0 {
+    // Dock owns material selection; keep the standalone window hidden to avoid
+    // competing floating brush UIs.
+    if docked.0 || !open.0 {
         return;
     }
     let Ok(ctx) = contexts.ctx_mut() else {
@@ -506,6 +524,55 @@ fn material_palette_panel(
             palette_panel_body(ui, active_name, armed.0, &shelves, &mut selected, live);
             ui_theme::liquid_glass_finish(ui.painter(), ui.min_rect(), ui_theme::RADIUS_PANEL);
         });
+}
+
+/// Compact material swatch grid for embedding inside the bottom dock drawer.
+///
+/// This is the dock-owned material selector; it does not create a floating window.
+pub fn draw_material_swatches_compact(ui: &mut egui::Ui, selected: &mut SelectedMaterial) {
+    let registry = MaterialRegistry::standard();
+    let shelves = build_shelves(registry);
+    let active_name = registry
+        .get(selected.material)
+        .map(|m| m.name)
+        .unwrap_or("—");
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Material").color(ui_theme::DIM).small());
+        ui.label(egui::RichText::new(active_name).strong().color(ui_theme::ACCENT_HI));
+    });
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        for (family, mats) in &shelves {
+            if mats.is_empty() {
+                continue;
+            }
+            ui.label(egui::RichText::new(family.label()).small().color(family.accent()));
+            for def in mats {
+                let is_selected = selected.material == def.id;
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+                let resp = resp.on_hover_text(def.name);
+                if resp.clicked() {
+                    selected.material = def.id;
+                }
+                let inner = rect.shrink(1.0);
+                let base = swatch_color(def);
+                let painter = ui.painter();
+                paint_swatch_gloss(painter, inner, base, 6.0);
+                paint_swatch_phase_hint(painter, inner, def.phase, u32::from(def.id.0));
+                paint_swatch_bevel(painter, inner);
+                let stroke = if is_selected {
+                    egui::Stroke::new(2.0, family.accent())
+                } else if resp.hovered() {
+                    egui::Stroke::new(1.0, ui_theme::ACCENT_HI)
+                } else {
+                    egui::Stroke::new(1.0, ui_theme::BORDER)
+                };
+                painter.rect_stroke(inner, 6.0, stroke, egui::StrokeKind::Inside);
+            }
+            ui.add_space(6.0);
+        }
+    });
 }
 
 /// Window interior: header, cluster combobox, and family swatch shelves.

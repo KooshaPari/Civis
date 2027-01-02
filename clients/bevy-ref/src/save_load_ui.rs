@@ -46,16 +46,28 @@ impl Default for SaveLoadPanel {
     }
 }
 
+/// One-frame flag so `toggle_pause` does not also resume the simulation on the
+/// same Escape that closes the Save/Load browser.
+#[derive(Resource, Default)]
+pub(crate) struct SaveLoadEscapeBlock(pub bool);
+
 /// Registers the save/load slot browser.
 pub struct SaveLoadUiPlugin;
 
 impl Plugin for SaveLoadUiPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<SaveLoadPanel>().add_systems(
-            EguiPrimaryContextPass,
-            (refresh_slots_when_needed, render_save_slot_browser).chain(),
-        );
+        app.init_resource::<SaveLoadPanel>()
+            .init_resource::<SaveLoadEscapeBlock>()
+            .add_systems(Update, clear_save_load_escape_block.before(crate::menus::toggle_pause))
+            .add_systems(
+                EguiPrimaryContextPass,
+                (refresh_slots_when_needed, render_save_slot_browser).chain(),
+            );
     }
+}
+
+fn clear_save_load_escape_block(mut block: ResMut<SaveLoadEscapeBlock>) {
+    block.0 = false;
 }
 
 /// Default saves folder relative to the process run directory.
@@ -160,6 +172,7 @@ fn render_save_slot_browser(
     boot: Option<ResMut<WorldGenBoot>>,
     game_mode: Option<ResMut<GameUiMode>>,
     next_state: Option<ResMut<NextState<AppState>>>,
+    mut escape_block: ResMut<SaveLoadEscapeBlock>,
 ) {
     if !panel.visible {
         return;
@@ -175,6 +188,7 @@ fn render_save_slot_browser(
     crate::ui_theme::ensure_theme_applied(ctx);
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         panel.visible = false;
+        escape_block.0 = true;
         return;
     }
     let screen = ctx.content_rect();

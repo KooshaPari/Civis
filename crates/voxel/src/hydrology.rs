@@ -293,8 +293,8 @@ pub fn flow_accumulation_d8(heights: &[i32], width: usize, height: usize) -> D8F
     for z in 0..height {
         for x in 0..width {
             let i = idx(x, z, width);
-            let h0 = heights[i];
-            let mut best: Option<(usize, i32)> = None;
+            let h0 = i64::from(heights[i]);
+            let mut best: Option<(usize, i64)> = None;
             for (dx, dz) in D8_OFFSETS {
                 let nx = x as i32 + dx;
                 let nz = z as i32 + dz;
@@ -302,7 +302,7 @@ pub fn flow_accumulation_d8(heights: &[i32], width: usize, height: usize) -> D8F
                     continue;
                 }
                 let ni = idx(nx as usize, nz as usize, width);
-                let drop = h0 - heights[ni];
+                let drop = h0 - i64::from(heights[ni]);
                 if drop > 0 {
                     match best {
                         Some((_, best_drop)) if drop <= best_drop => {}
@@ -627,23 +627,28 @@ impl WaterEmitter {
     /// Apply emitter for one tick to a current water surface level.
     #[must_use]
     pub fn step(&self, current_level: i32) -> i32 {
-        let rate = self.flow_rate as i32;
-        match self.kind {
+        let rate = i64::from(self.flow_rate);
+        let level = i64::from(current_level);
+        let target = i64::from(self.target_elevation);
+        let next = match self.kind {
             EmitterKind::Source => {
-                if current_level >= self.target_elevation {
-                    current_level
+                if level >= target {
+                    level
                 } else {
-                    (current_level + rate).min(self.target_elevation)
+                    (level.saturating_add(rate)).min(target)
                 }
             }
             EmitterKind::Sink => {
-                if current_level <= self.target_elevation {
-                    current_level
+                if level <= target {
+                    level
                 } else {
-                    (current_level - rate).max(self.target_elevation)
+                    (level.saturating_sub(rate)).max(target)
                 }
             }
-        }
+        };
+        // `next` is clamped to `target` (an i32) whenever it differs from `level`,
+        // and equals `level` otherwise, so the cast back to i32 is lossless.
+        next as i32
     }
 
     /// Estimate ticks until target is reached from `current_level`.
@@ -657,13 +662,15 @@ impl WaterEmitter {
             };
         }
         let delta = match self.kind {
-            EmitterKind::Source => (self.target_elevation - current_level).max(0),
-            EmitterKind::Sink => (current_level - self.target_elevation).max(0),
-        };
+            EmitterKind::Source => i64::from(self.target_elevation) - i64::from(current_level),
+            EmitterKind::Sink => i64::from(current_level) - i64::from(self.target_elevation),
+        }
+        .max(0);
         if delta == 0 {
             0
         } else {
-            ((delta as u32) + self.flow_rate - 1) / self.flow_rate
+            let rate = i64::from(self.flow_rate);
+            ((delta + rate - 1) / rate) as u32
         }
     }
 }
@@ -833,5 +840,39 @@ mod tests {
         assert_eq!(level3, 1);
         assert_eq!(ticks3, 1);
         assert_eq!(stuck.eta_ticks(1), u32::MAX);
+    }
+
+    #[test]
+    fn extreme_emitter_rates_do_not_overflow() {
+        let source = WaterEmitter::source(0, 0, 10, u32::MAX);
+        assert_eq!(source.step(0), 10); // rate as i32 would be -1
+        assert_eq!(source.eta_ticks(0), 1); // delta as u32 + rate overflowed
+
+        let sink = WaterEmitter::sink(0, 0, -10, u32::MAX);
+        assert_eq!(sink.step(0), -10);
+        assert_eq!(sink.eta_ticks(0), 1);
+
+        // Extreme level deltas also exceed the i32 intermediate range.
+        let wide_source = WaterEmitter::source(0, 0, i32::MAX, 1);
+        assert_eq!(wide_source.eta_ticks(i32::MIN), u32::MAX);
+        assert_eq!(wide_source.step(i32::MIN), i32::MIN + 1);
+        let wide_sink = WaterEmitter::sink(0, 0, i32::MIN, 1);
+        assert_eq!(wide_sink.eta_ticks(i32::MAX), u32::MAX);
+        assert_eq!(wide_sink.step(i32::MAX), i32::MAX - 1);
+    }
+
+    #[test]
+    fn d8_extreme_elevation_drops_do_not_overflow() {
+        // h0 - neighbor overflows i32 for [i32::MAX, -1] (done on 2x1 grid).
+        let heights = [i32::MAX, -1];
+        let flow = flow_accumulation_d8(&heights, 2, 1);
+        assert_eq!(flow.downstream[0], Some(1));
+        assert_eq!(flow.downstream[1], None);
+
+        // Reverse extreme: i32::MIN and i32::MAX.
+        let heights2 = [i32::MIN, i32::MAX];
+        let flow2 = flow_accumulation_d8(&heights2, 2, 1);
+        assert_eq!(flow2.downstream[0], None);
+        assert_eq!(flow2.downstream[1], Some(0));
     }
 }

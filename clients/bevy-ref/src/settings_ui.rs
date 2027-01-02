@@ -1272,8 +1272,14 @@ impl Plugin for SettingsPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(GameSettings::load())
             .insert_resource(KeybindCaptureState::default())
-            .add_systems(Update, (open_settings_for_autoshot, toggle_settings_panel))
-            .add_systems(Update, capture_keybind_input)
+            .add_systems(
+                Update,
+                (
+                    (open_settings_for_autoshot, toggle_settings_panel)
+                        .after(capture_keybind_input),
+                    capture_keybind_input,
+                ),
+            )
             .add_systems(EguiPrimaryContextPass, draw_settings_panel);
         #[cfg(feature = "audio")]
         app.add_systems(Update, sync_audio_settings);
@@ -1651,7 +1657,12 @@ fn draw_footer(
                 ui_theme::PillVariant::Secondary,
                 egui::vec2(96.0, 34.0),
             )
-            .on_hover_text("Close settings (Esc)")
+            .on_hover_text(format!(
+                "Close settings ({})",
+                settings
+                    .key_for(ACTION_CLOSE_PANEL)
+                    .map_or_else(|| "unbound".to_string(), |binding| binding.label())
+            ))
             .clicked()
             {
                 *open = false;

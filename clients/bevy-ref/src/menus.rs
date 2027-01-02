@@ -668,6 +668,8 @@ pub(crate) fn toggle_pause(
     app_state: Option<Res<State<AppState>>>,
     outcome_overlay: Option<Res<OutcomeOverlayState>>,
     escape_block: Option<Res<OutcomeEscapeBlock>>,
+    save_load_escape_block: Option<Res<crate::save_load_ui::SaveLoadEscapeBlock>>,
+    save_load_panel: Option<Res<crate::save_load_ui::SaveLoadPanel>>,
     mut controls_help: Option<ResMut<crate::controls_help::ControlsHelpOpen>>,
     mut mode: ResMut<GameUiMode>,
     mut game_speed: Option<ResMut<GameSpeed>>,
@@ -690,6 +692,16 @@ pub(crate) fn toggle_pause(
 
     // Same-frame: outcome modal dismissed Esc → do not also toggle pause.
     if escape_block.map(|block| block.0).unwrap_or(false) {
+        return;
+    }
+    // Save/Load browser owns Esc while open, including the frame it closes.
+    // The UI pass sets `SaveLoadEscapeBlock` after `toggle_pause` runs.
+    if esc_pressed
+        && (save_load_escape_block.map(|block| block.0).unwrap_or(false)
+            || save_load_panel
+                .as_ref()
+                .is_some_and(|panel| panel.visible))
+    {
         return;
     }
     if let Some(overlay) = outcome_overlay.as_ref() {

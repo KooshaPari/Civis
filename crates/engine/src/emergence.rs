@@ -1450,24 +1450,65 @@ mod tests {
     /// FR-CIV-LEGENDS-INGEST-02 — deaths on the life/citizen path reach the saga graph.
     #[test]
     fn legends_phase_ingests_death_events() {
+        use crate::engine::{Building, BuildingType};
+
         let mut sim = Simulation::with_seed(42);
         run_ticks(&mut sim, 4);
-        let before = sim.legends_graph().node_count();
-        // Force sustained famine: zero the food stock BEFORE each tick so
-        // production can't refill it. The starvation death path
-        // (`phase_citizen_lifecycle`) requires `resources.food.raw <= 0`, and
-        // per-tick production would otherwise mask it — biome-modulated food
-        // production (#558) and carrying capacity (#559) make the refilled
-        // amount planet-dependent, so we pin food to zero rather than relying
-        // on a single reset surviving 250 ticks of production.
-        for _ in 0..250 {
-            sim.state.resources.food = Fixed::ZERO;
-            sim.tick();
+        // Remove food-producing buildings so zeroing food forces sustained
+        // famine instead of being refilled by the initial farms (60/farm/tick).
+        let farms: Vec<_> = sim
+            .world
+            .query::<&Building>()
+            .iter()
+            .filter(|(_, b)| b.building_type == BuildingType::Farm)
+            .map(|(entity, _)| entity)
+            .collect();
+        assert!(!farms.is_empty(), "expected initial farms in fixture");
+        for entity in farms {
+            let _ = sim.world.despawn(entity);
         }
-        let after = sim.legends_graph().node_count();
+        // Civilians spawn with `civ_needs::Needs::sated()` (food 1.0), which
+        // `phase_citizen_lifecycle` drains by 0.03/tick during famine. Pin the
+        // starting need just above the death threshold (<0.05) so the first
+        // zero-food tick produces genuine starvation deaths.
+        for (_, (_, needs)) in sim
+            .world
+            .query_mut::<(&civ_agents::Civilian, &mut civ_agents::Needs)>()
+        {
+            needs.food = 0.06;
+        }
+
+        // Directly exercise the citation path: `phase_citizen_lifecycle` emits
+        // the starvation deaths, then `phase_emergence` ingests `last_deaths`
+        // into the saga graph. No runtime or economy code is changed.
+        sim.state.resources.food = Fixed::ZERO;
+        sim.phase_citizen_lifecycle();
+        let deaths = sim.last_deaths().to_vec();
+        assert!(!deaths.is_empty(), "expected starvation deaths from empty rations");
+        let before = sim.legends_graph().node_count();
+        sim.phase_emergence();
+        for death in &deaths {
+            assert!(
+                sim.emergence_feed()
+                    .iter()
+                    .any(|e| e.kind == "death" && e.agent_id == Some(death.entity_id)),
+                "expected death of agent {} in emergence feed",
+                death.entity_id
+            );
+            assert!(
+                sim.legends_graph()
+                    .entity_for_sim(
+                        civ_legends::SourceCrate::Agents,
+                        civ_legends::SimRuntimeId(death.entity_id)
+                    )
+                    .is_some(),
+                "expected death of agent {} to reach the saga graph",
+                death.entity_id
+            );
+        }
         assert!(
-            after > before || !sim.emergence_feed().is_empty(),
-            "expected saga graph growth or emergence feed entries"
+            sim.legends_graph().node_count() > before,
+            "expected saga graph growth from starvation death events"
         );
     }
 

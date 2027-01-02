@@ -1,17 +1,41 @@
 {
 	"version": "1",
 	"repo": "Civis",
-	"git_sha": "873ed338617eda74adc9006be5c8b100006e3301",
-	"content_hash": "94c6d28bb666e210f6ff65cd8f648a538b395e89ac21247d4a0bc70339493e66",
-	"created_at": "2026-12-31T02:21:39Z",
+	"git_sha": "e2a55289d96c154ce0251ec273d16f90a75da2b0",
+	"content_hash": "867279f97993284835e65fd15a1640e9f48cfa89dc5603ad0c16459c966cb065",
+	"created_at": "2027-01-02T07:12:12Z",
 	"runner": {
 		"host": "KOOSHAPARI-DESK",
 		"rust": "rustc 1.100.0 (0ef1bc386 2026-11-09)"
 	},
 	"gates": {
-		"civis_3d_verify": {
+		"extra_cargo_audit": {
+			"detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)",
+			"status": "skip"
+		},
+		"extra_cargo_semver": {
+			"detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)",
+			"status": "skip"
+		},
+		"web_test": {
 			"detail": "",
 			"status": "pass"
+		},
+		"extra_fr_coverage": {
+			"detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)",
+			"status": "skip"
+		},
+		"dashboard_build": {
+			"detail": "",
+			"status": "pass"
+		},
+		"extra_cargo_machete": {
+			"detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)",
+			"status": "skip"
+		},
+		"unreal_preflight": {
+			"status": "fail",
+			"detail": ""
 		},
 		"dashboard_typecheck": {
 			"detail": "",
@@ -21,39 +45,19 @@
 			"detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)",
 			"status": "skip"
 		},
-		"extra_cargo_audit": {
+		"extra_security_guard": {
 			"detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)",
 			"status": "skip"
-		},
-		"unreal_preflight": {
-			"status": "fail",
-			"detail": ""
 		},
 		"bevy_egui_check": {
 			"detail": "",
 			"status": "pass"
 		},
-		"dashboard_build": {
+		"civis_3d_verify": {
 			"detail": "",
 			"status": "pass"
 		},
-		"extra_fr_coverage": {
-			"detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)",
-			"status": "skip"
-		},
-		"extra_cargo_machete": {
-			"detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)",
-			"status": "skip"
-		},
-		"web_test": {
-			"detail": "",
-			"status": "pass"
-		},
-		"unreal_build": {
-			"status": "fail",
-			"detail": ""
-		},
-		"extra_security_guard": {
+		"extra_trufflehog": {
 			"detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)",
 			"status": "skip"
 		},
@@ -61,14 +65,10 @@
 			"detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)",
 			"status": "skip"
 		},
-		"extra_cargo_semver": {
-			"detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)",
-			"status": "skip"
-		},
-		"extra_trufflehog": {
-			"detail": "CIVIS_QUALITY_EXTRAS not set (opt-in)",
-			"status": "skip"
+		"unreal_build": {
+			"status": "fail",
+			"detail": ""
 		}
 	},
-	"manifest_hash": "11cab2d10d1e079af34ea73a6457d63568f484889e3ac095a4bcc4be8e0166aa"
+	"manifest_hash": "a26ebe41e44cc23ac6cd34d2c826a2dadec8714b1e44df3776b93a0426df5e1b"
 }

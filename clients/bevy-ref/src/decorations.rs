@@ -127,8 +127,10 @@ fn build_foliage_lobe(radius: f32, seed: f32, base_rgb: [f32; 3]) -> Mesh {
             normals.push(Vec3::new(nx, ny, nz).normalize().to_array());
             uvs.push([u, v]);
 
-            // Per-vertex AO: darker underside & inner recesses, sunlit tips.
-            let ao = (0.48 + (ny * 0.5 + 0.5) * 0.45 + (jitter - 0.78) * 0.40).clamp(0.35, 1.15);
+            // Per-vertex AO + sun-side lift: shaded inner crown stays rich,
+            // while sunlit upper/side lobes read as layered, lively foliage.
+            let sun_side = (ny * 0.55 + nx * 0.22 + nz * 0.38).clamp(-0.35, 1.0);
+            let ao = (0.68 + sun_side * 0.42 + (jitter - 0.78) * 0.45).clamp(0.52, 1.25);
             colors.push([
                 (base_rgb[0] * ao).clamp(0.0, 1.0),
                 (base_rgb[1] * ao).clamp(0.0, 1.0),
@@ -174,9 +176,9 @@ fn build_conifer_tier(radius: f32, height: f32, seed: f32, base_rgb: [f32; 3]) -
     positions.push([0.0, height, 0.0]);
     normals.push([0.0, 1.0, 0.0]);
     colors.push([
-        (base_rgb[0] * 1.18).min(1.0),
-        (base_rgb[1] * 1.18).min(1.0),
-        (base_rgb[2] * 1.15).min(1.0),
+        (base_rgb[0] * 1.26).min(1.0),
+        (base_rgb[1] * 1.26).min(1.0),
+        (base_rgb[2] * 1.18).min(1.0),
         1.0,
     ]);
     uvs.push([0.5, 0.0]);
@@ -193,7 +195,8 @@ fn build_conifer_tier(radius: f32, height: f32, seed: f32, base_rgb: [f32; 3]) -
         let sz = theta.sin();
         positions.push([cx * r, droop, sz * r]);
         normals.push(Vec3::new(cx, 0.45, sz).normalize().to_array());
-        let ao = 0.55 + (jag - 0.70) * 0.55;
+        let sun_side = (cx * 0.28 + sz * 0.42 + 0.35).clamp(0.0, 1.0);
+        let ao = (0.72 + (jag - 0.70) * 0.55 + sun_side * 0.25).clamp(0.60, 1.24);
         colors.push([
             (base_rgb[0] * ao).clamp(0.0, 1.0),
             (base_rgb[1] * ao).clamp(0.0, 1.0),
@@ -399,33 +402,52 @@ pub fn spawn_decorations_for_active_field(
         procedural_pom_material(&mut images, &mut materials, ProceduralSurfaceKind::Rock);
     let foliage_mat = materials.add(StandardMaterial {
         base_color: Color::WHITE,
-        perceptual_roughness: 0.84,
+        perceptual_roughness: 0.76,
         metallic: 0.0,
-        reflectance: 0.28,
+        reflectance: 0.32,
         ..default()
     });
+    // Three subtle stand-level tints break up uniform forest colour while
+    // keeping every canopy in a lush, sunlit daylight palette.
+    let foliage_variants = [
+        foliage_mat.clone(),
+        materials.add(StandardMaterial {
+            base_color: Color::srgb(1.10, 1.08, 0.94),
+            perceptual_roughness: 0.74,
+            metallic: 0.0,
+            reflectance: 0.32,
+            ..default()
+        }),
+        materials.add(StandardMaterial {
+            base_color: Color::srgb(0.90, 1.00, 1.06),
+            perceptual_roughness: 0.78,
+            metallic: 0.0,
+            reflectance: 0.30,
+            ..default()
+        }),
+    ];
 
     // Pre-build a small pool of varied procedural meshes for instanced reuse.
     let oak_trunk = meshes.add(build_tapered_trunk(0.42, 0.18, 3.6, 8, 4, 1.3));
     let oak_limb = meshes.add(build_tapered_trunk(0.16, 0.07, 1.9, 6, 2, 4.7));
     let oak_lobes = [
-        meshes.add(build_foliage_lobe(1.45, 1.1, [0.18, 0.42, 0.14])),
-        meshes.add(build_foliage_lobe(1.25, 3.7, [0.24, 0.48, 0.16])),
-        meshes.add(build_foliage_lobe(1.15, 7.3, [0.15, 0.36, 0.13])),
+        meshes.add(build_foliage_lobe(1.45, 1.1, [0.30, 0.62, 0.22])),
+        meshes.add(build_foliage_lobe(1.25, 3.7, [0.38, 0.70, 0.25])),
+        meshes.add(build_foliage_lobe(1.15, 7.3, [0.26, 0.55, 0.20])),
     ];
 
     let pine_trunk = meshes.add(build_tapered_trunk(0.32, 0.08, 5.2, 7, 4, 2.9));
     let pine_tiers = [
-        meshes.add(build_conifer_tier(2.1, 1.9, 1.0, [0.10, 0.28, 0.14])),
-        meshes.add(build_conifer_tier(1.75, 1.7, 2.3, [0.12, 0.32, 0.15])),
-        meshes.add(build_conifer_tier(1.40, 1.5, 3.7, [0.14, 0.35, 0.16])),
-        meshes.add(build_conifer_tier(1.05, 1.3, 5.1, [0.16, 0.38, 0.18])),
-        meshes.add(build_conifer_tier(0.68, 1.1, 6.7, [0.18, 0.42, 0.20])),
+        meshes.add(build_conifer_tier(2.1, 1.9, 1.0, [0.18, 0.44, 0.24])),
+        meshes.add(build_conifer_tier(1.75, 1.7, 2.3, [0.21, 0.49, 0.26])),
+        meshes.add(build_conifer_tier(1.40, 1.5, 3.7, [0.24, 0.53, 0.28])),
+        meshes.add(build_conifer_tier(1.05, 1.3, 5.1, [0.27, 0.58, 0.30])),
+        meshes.add(build_conifer_tier(0.68, 1.1, 6.7, [0.30, 0.62, 0.32])),
     ];
 
     let mossy_boulder = meshes.add(build_weathered_boulder(1.5, 2.1, false));
     let snowy_boulder = meshes.add(build_weathered_boulder(1.6, 5.3, true));
-    let bush_mesh = meshes.add(build_foliage_lobe(0.85, 9.1, [0.20, 0.44, 0.15]));
+    let bush_mesh = meshes.add(build_foliage_lobe(0.85, 9.1, [0.32, 0.64, 0.23]));
 
     let world_size = active_world_size();
     let half = world_size * 0.5;
@@ -479,6 +501,9 @@ pub fn spawn_decorations_for_active_field(
 
             let yaw = hash(sx * 0.53, sz * 0.41) * TAU;
             let scale = 0.85 + hash(sx * 0.19, sz * 0.67) * 0.55;
+            // Stand-level tint: neighbouring trees in a grove share a subtle
+            // warm/cool shift so clusters read as layered foliage stands.
+            let stand_mat = foliage_variants[(hash(sx * 0.43, sz * 0.79) * 3.0) as usize % 3].clone();
 
             if tree_here {
                 // Conifer at higher elevations, Broadleaf Oak in temperate lowlands
@@ -512,9 +537,14 @@ pub fn spawn_decorations_for_active_field(
                                     tilt_x,
                                     tilt_z,
                                 );
+                                let tier_mat = if idx < 2 {
+                                    foliage_variants[2].clone()
+                                } else {
+                                    stand_mat.clone()
+                                };
                                 parent.spawn((
                                     Mesh3d(tier_mesh.clone()),
-                                    MeshMaterial3d(foliage_mat.clone()),
+                                    MeshMaterial3d(tier_mat),
                                     Transform::from_xyz(0.0, ty, 0.0).with_rotation(tier_rot),
                                     WindSway {
                                         base_rotation: tier_rot,
@@ -570,9 +600,14 @@ pub fn spawn_decorations_for_active_field(
                                     0.12 * (i as f32).sin(),
                                     0.12 * (i as f32).cos(),
                                 );
+                                let lobe_mat = if i < 2 {
+                                    stand_mat.clone()
+                                } else {
+                                    foliage_variants[(i + 1) % foliage_variants.len()].clone()
+                                };
                                 parent.spawn((
                                     Mesh3d(oak_lobes[i % oak_lobes.len()].clone()),
-                                    MeshMaterial3d(foliage_mat.clone()),
+                                    MeshMaterial3d(lobe_mat),
                                     Transform::from_translation(off)
                                         .with_rotation(lobe_rot)
                                         .with_scale(Vec3::splat(0.85 + (i % 3) as f32 * 0.14)),
@@ -612,7 +647,7 @@ pub fn spawn_decorations_for_active_field(
                             commands.spawn((
                                 SandboxDecoration,
                                 Mesh3d(pine_tiers[1].clone()),
-                                MeshMaterial3d(foliage_mat.clone()),
+                                MeshMaterial3d(stand_mat.clone()),
                                 Transform::from_xyz(wx2, h2 - 0.15 + 2.6 * scale2, wz2)
                                     .with_rotation(root_rot2)
                                     .with_scale(Vec3::splat(scale2)),
@@ -635,7 +670,7 @@ pub fn spawn_decorations_for_active_field(
                             commands.spawn((
                                 SandboxDecoration,
                                 Mesh3d(oak_lobes[1].clone()),
-                                MeshMaterial3d(foliage_mat.clone()),
+                                MeshMaterial3d(stand_mat.clone()),
                                 Transform::from_xyz(wx2, h2 - 0.15 + 4.0 * scale2, wz2)
                                     .with_rotation(root_rot2)
                                     .with_scale(Vec3::splat(scale2)),
@@ -670,7 +705,7 @@ pub fn spawn_decorations_for_active_field(
                 commands.spawn((
                     SandboxDecoration,
                     Mesh3d(bush_mesh.clone()),
-                    MeshMaterial3d(foliage_mat.clone()),
+                    MeshMaterial3d(foliage_variants[(hash(sx * 0.61, sz * 0.23) * 3.0) as usize % 3].clone()),
                     Transform::from_xyz(world_x, height + 0.35, world_z)
                         .with_rotation(rot)
                         .with_scale(Vec3::new(scale * 1.2, scale * 0.75, scale * 1.1)),

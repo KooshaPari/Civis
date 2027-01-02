@@ -1,3 +1,4 @@
+use bevy::camera::Exposure;
 use bevy::light::AtmosphereEnvironmentMapLight;
 use bevy::pbr::{Atmosphere, AtmosphereSettings, DistanceFog, FogFalloff, ScatteringMedium};
 use bevy::prelude::*;
@@ -6,6 +7,11 @@ use std::f32::consts::{PI, TAU};
 use crate::terrain::{active_water_level, active_world_size, lerp};
 
 const DAY_LENGTH_SECONDS: f32 = 10.0 * 60.0;
+/// Clear midday sun illuminance (lux), calibrated with `EXPOSURE_EV100` below.
+const DAYLIGHT_SUN_LUX: f32 = 52_000.0;
+/// Camera exposure for crisp daylight: bright enough for lush terrain and
+/// sunlit canopy highlights without clipping beaches, snow, or water glints.
+const DAYLIGHT_EXPOSURE_EV100: f32 = 11.6;
 const STAR_COUNT: usize = 240;
 const STAR_SHELL_RADIUS: f32 = 1_500.0;
 
@@ -59,10 +65,13 @@ pub struct CameraAtmosphereConfigured;
 /// - `0.75` = solar noon (high in the sky, `y > 0.9`)
 /// - `0.00` / `1.00` = sunset (horizon, -X)
 /// - `0.25` = midnight (`y < -0.9`)
+///
+/// The `z` tilt keeps midday shadows angled across ridges and tree crowns
+/// instead of flattening them straight down.
 #[must_use]
 pub fn sun_direction_for_time(time_of_day: f32) -> Vec3 {
     let sun_angle = (time_of_day - 0.5) * TAU;
-    Vec3::new(sun_angle.cos(), sun_angle.sin(), 0.35).normalize()
+    Vec3::new(sun_angle.cos(), sun_angle.sin() * 1.05, 0.52).normalize()
 }
 
 /// World transform for the sun `DirectionalLight` at `time_of_day`.
@@ -104,8 +113,11 @@ pub fn attach_camera_atmosphere(
             Atmosphere::earthlike(medium),
             AtmosphereSettings::default(),
             AtmosphereEnvironmentMapLight {
-                intensity: 1.0,
+                intensity: 1.35,
                 ..default()
+            },
+            Exposure {
+                ev100: DAYLIGHT_EXPOSURE_EV100,
             },
             horizon_distance_fog(),
             CameraAtmosphereConfigured,
@@ -120,11 +132,11 @@ pub fn horizon_distance_fog() -> DistanceFog {
     let world = active_world_size();
     // Start fading past the playable area and fully blend well beyond it so the
     // 8x ocean horizon reads as infinite.
-    let start = (world * 0.55).max(180.0);
-    let end = (world * 3.2).max(900.0);
+    let start = (world * 0.72).max(240.0);
+    let end = (world * 4.2).max(1_200.0);
     DistanceFog {
-        color: Color::srgba(0.62, 0.76, 0.90, 1.0),
-        directional_light_color: Color::srgba(1.0, 0.95, 0.85, 0.35),
+        color: Color::srgba(0.74, 0.88, 0.98, 1.0),
+        directional_light_color: Color::srgba(1.0, 0.95, 0.82, 0.45),
         directional_light_exponent: 24.0,
         falloff: FogFalloff::Linear { start, end },
     }
@@ -135,12 +147,12 @@ pub fn setup_atmosphere(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    commands.insert_resource(ClearColor(Color::srgba(0.54, 0.74, 0.92, 1.0)));
-    // PBR-calibrated ambient: warm-white at 150 lux so shadowed faces retain
-    // colour without washing out the directional-light contrast.
+    commands.insert_resource(ClearColor(Color::srgba(0.66, 0.85, 0.98, 1.0)));
+    // Cool sky fill at 240 cd/m^2 lifts shadowed ridges and canopy interiors
+    // while the warm directional sun keeps crisp lit-vs-shade separation.
     commands.insert_resource(GlobalAmbientLight {
-        color: Color::srgb(1.0, 0.97, 0.92), // very slightly warm
-        brightness: 150.0,
+        color: Color::srgb(0.78, 0.89, 1.0),
+        brightness: 240.0,
         affects_lightmapped_meshes: true,
     });
     commands.insert_resource(DayNightCycle::default());
@@ -150,8 +162,9 @@ pub fn setup_atmosphere(
         SunLight,
         DirectionalLight {
             // Physically-based daylight illuminance tuned for Bevy 0.18
-            // Atmosphere + TonyMcMapface/ACES tonemapping.
-            illuminance: 32_000.0,
+            // Atmosphere + ACES tonemapping at EV100 11.6.
+            illuminance: DAYLIGHT_SUN_LUX,
+            color: Color::srgb(1.0, 0.96, 0.88).into(),
             shadows_enabled: true,
             ..default()
         },
@@ -191,14 +204,13 @@ pub fn setup_atmosphere(
             )),
         ),
         MeshMaterial3d(materials.add(StandardMaterial {
-            // Deep ocean-blue, semi-transparent.
-            base_color: Color::srgba(0.06, 0.22, 0.55, 0.82),
-            // Near-mirror roughness for specular highlights on bright sun.
-            perceptual_roughness: 0.04,
+            // Luminous turquoise-azure water with crisp shoreline readability.
+            base_color: Color::srgba(0.12, 0.46, 0.76, 0.88),
+            // Near-mirror roughness for sharp sun glints and sky reflections.
+            perceptual_roughness: 0.035,
             // High Fresnel reflectance → vivid sky/sun reflections at grazing
-            // angles (Bevy remaps reflectance 0.75 → F0 ~0.30 for dielectrics).
-            reflectance: 0.75,
-            // Allow Fresnel rim on metallic path for even stronger glint.
+            // angles (Bevy remaps reflectance 0.85 → F0 ~0.48 for dielectrics).
+            reflectance: 0.85,
             metallic: 0.0,
             alpha_mode: AlphaMode::Blend,
             ..default()
@@ -295,8 +307,8 @@ pub fn update_lighting(
         1.0 - smoothstep(0.0, 0.16, t)
     };
     let night_blue = Color::srgb(0.03, 0.06, 0.16);
-    let sky_day = Color::srgb(0.53, 0.76, 0.95);
-    let sky_dusk = Color::srgb(0.78, 0.37, 0.23);
+    let sky_day = Color::srgb(0.66, 0.85, 0.98);
+    let sky_dusk = Color::srgb(0.84, 0.44, 0.27);
     let sky_dawn = Color::srgb(0.94, 0.61, 0.34);
     let sky = blend_colors(
         blend_colors(night_blue, sky_dawn, dawn_weight),
@@ -307,21 +319,27 @@ pub fn update_lighting(
 
     // Keep distance fog matched to the horizon/sky so far mountains and the
     // ocean plane disappear into atmospheric haze instead of a hard void edge.
-    let fog_base = blend_colors(sky, sky_day, (daylight * 0.85).max(0.05));
+    let fog_base = blend_colors(sky, sky_day, (daylight * 0.92).max(0.05));
     let fog_srgba = fog_base.to_srgba();
     for mut fog in &mut fog_query {
-        fog.color = Color::srgba(fog_srgba.red, fog_srgba.green, fog_srgba.blue, 1.0);
+        // Keep the clear-day horizon luminous while distant ridges stay distinct.
+        fog.color = Color::srgba(
+            (fog_srgba.red + 0.06 * daylight).min(1.0),
+            (fog_srgba.green + 0.05 * daylight).min(1.0),
+            (fog_srgba.blue + 0.02 * daylight).min(1.0),
+            1.0,
+        );
         let sun_tint = if daylight > 0.15 {
-            0.28 * daylight
+            0.36 * daylight
         } else {
             0.0
         };
-        fog.directional_light_color = Color::srgba(1.0, 0.90, 0.75, sun_tint);
+        fog.directional_light_color = Color::srgba(1.0, 0.94, 0.80, sun_tint);
     }
 
     if let Ok(mut sun_light) = sun_query.single_mut() {
         sun_light.color = if daylight > 0.55 {
-            Color::WHITE.into()
+            Color::srgb(1.0, 0.96, 0.88).into()
         } else if dawn_weight > dusk_weight {
             sun_color.into()
         } else if dusk_weight > 0.0 {
@@ -330,7 +348,7 @@ pub fn update_lighting(
             Color::srgb(0.4, 0.5, 0.8).into()
         };
         sun_light.illuminance = if daylight > 0.1 {
-            32_000.0 * daylight.max(0.20)
+            DAYLIGHT_SUN_LUX * daylight.max(0.20)
         } else {
             200.0
         };

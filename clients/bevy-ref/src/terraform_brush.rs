@@ -366,6 +366,51 @@ pub struct BrushStroke {
     /// was exhausted. Keeps fast drags gap-free across frames instead of
     /// dropping positions.
     pub pending_center: Option<Vec3>,
+    /// Accumulated unstamped dwell time while holding still in continuous mode.
+    /// Prevents frame-rate-dependent burst strength without stamping idle frames.
+    pub dwell_secs: f32,
+}
+
+impl BrushStroke {
+    /// Clear transient stroke state on press/release/tool switch.
+    fn reset(&mut self) {
+        self.active = false;
+        self.anchor_height = None;
+        self.last_center = None;
+        self.pending_center = None;
+        self.dwell_secs = 0.0;
+    }
+}
+
+/// Reference frame duration (60 FPS) used to normalise continuous brush
+/// application across 30/60/120+ FPS frame rates.
+pub const BRUSH_REFERENCE_DT: f32 = 1.0 / 60.0;
+/// Maximum dt accounted for in one frame so a stall/tab-resume never emits a
+/// huge burst of terrain edits.
+pub const BRUSH_MAX_DT: f32 = 0.05;
+/// Minimum elapsed dwell time before a stationary continuous brush stamps
+/// again (roughly 12 Hz while idle-held).
+pub const BRUSH_DWELL_INTERVAL: f32 = 0.08;
+/// Reference spacing (metres) for interpolated drag stamps.
+pub const BRUSH_SPACING_FRACTION: f32 = 0.25;
+
+/// Clamp a frame delta to the brush's usable range.
+#[must_use]
+pub fn clamped_brush_dt(dt: f32) -> f32 {
+    if !dt.is_finite() || dt <= 0.0 {
+        return BRUSH_REFERENCE_DT;
+    }
+    dt.min(BRUSH_MAX_DT)
+}
+
+/// Scale the per-stamp strength so a drag split into `stamp_count` overlapping
+/// interpolated stamps deposits roughly the same total height as a single
+/// press at the same frame duration, independent of cursor speed or FPS.
+#[must_use]
+pub fn stroke_stamp_scale(stamp_count: usize, dt: f32) -> f32 {
+    let count = stamp_count.max(1) as f32;
+    let time_scale = (clamped_brush_dt(dt) / BRUSH_REFERENCE_DT).clamp(0.25, 1.5);
+    (time_scale / count.sqrt()).clamp(0.1, 1.5)
 }
 
 /// Plugin wiring the brush settings, stroke state, edit message + emit system.
@@ -667,7 +712,7 @@ pub const STAMPS_PER_FRAME: usize = 16;
 /// by the press). Slow sub-step drags still produce one stamp at `to`, so no
 /// gap is skipped. The returned vec is bounded by `STAMPS_PER_FRAME`.
 fn stroke_segment(from: Vec3, to: Vec3, radius: f32) -> Vec<Vec3> {
-    let step = (radius * 0.25).max(0.35);
+    let step = (radius * BRUSH_SPACING_FRACTION).max(0.35);
     let dist = from.distance(to);
     if dist <= step {
         return vec![to];
@@ -686,6 +731,31 @@ fn stroke_segment(from: Vec3, to: Vec3, radius: f32) -> Vec<Vec3> {
         .collect()
 }
 
+/// Apply multiple interpolated stamps with a shared dt-normalised strength
+/// scale so overlapping stamps do not over-sculpt a fast drag.
+pub(crate) fn emit_stroke_stamps(
+    edits: &mut MessageWriter<TerraformEditRequest>,
+    points: &[Vec3],
+    brush: &BrushSettings,
+    target_height: f32,
+    dt: f32,
+) {
+    let scale = stroke_stamp_scale(points.len(), dt);
+    let strength = brush.effective_strength() * scale;
+    for &p in points {
+        edits.write(TerraformEditRequest {
+            center: p,
+            radius: brush.radius,
+            strength,
+            falloff: brush.falloff,
+            shape: brush.shape,
+            op: brush.op,
+            target_height,
+            biome_id: brush.biome_id,
+        });
+    }
+}
+
 /// Translate a click/drag under the Terraform tool into [`TerraformEditRequest`]
 /// stamps, honouring the egui pointer gate and the shared cursor hit.
 pub(crate) fn emit_terraform_edits(
@@ -696,23 +766,20 @@ pub(crate) fn emit_terraform_edits(
     over_ui: Res<PointerOverUi>,
     marker: Res<CursorMarker>,
     brush: Res<BrushSettings>,
+    time: Res<Time<()>>,
     mut stroke: ResMut<BrushStroke>,
     mut edits: MessageWriter<TerraformEditRequest>,
 ) {
     // Only the Terraform tool drives the brush; reset stroke state otherwise.
     if active.tool != SpawnTool::Terraform {
-        stroke.active = false;
-        stroke.anchor_height = None;
-        stroke.last_center = None;
+        stroke.reset();
         return;
     }
 
     let select_binding = select_action_binding(settings.as_deref());
     let released = select_binding_just_released(select_binding, &keys, &buttons);
     if released {
-        stroke.active = false;
-        stroke.anchor_height = None;
-        stroke.last_center = None;
+        stroke.reset();
         return;
     }
 
@@ -742,10 +809,14 @@ pub(crate) fn emit_terraform_edits(
         return;
     }
 
+    let dt = clamped_brush_dt(time.delta_secs());
+
     if pressed {
         stroke.active = true;
         stroke.anchor_height = Some(center.y);
         stroke.last_center = None;
+        stroke.pending_center = None;
+        stroke.dwell_secs = 0.0;
     }
 
     // Flatten targets the first-contact height for the whole stroke.
@@ -757,34 +828,37 @@ pub(crate) fn emit_terraform_edits(
     // Gap-free interpolation with a bounded per-frame budget. Pending points
     // carry over to the next frame so a fast drag never drops stroke positions.
     let mut stamp_points: Vec<Vec3> = Vec::new();
-    let start = stroke.last_center.or(stroke.pending_center);
     if pressed {
         stroke.pending_center = None;
         stamp_points.push(center);
-    } else if let Some(last) = start {
-        for p in stroke_segment(last, center, brush.radius) {
-            if stamp_points.len() >= STAMPS_PER_FRAME {
-                break;
+    } else if let Some(last) = stroke.pending_center.or(stroke.last_center) {
+        // Do not emit duplicate stamps on idle frames when the cursor has not
+        // moved. Accumulate dwell time instead and only stamp when the dwell
+        // interval elapses, at a dt-normalised strength.
+        let moved = last.distance_squared(center) > 1e-6;
+        if moved {
+            for p in stroke_segment(last, center, brush.radius) {
+                if stamp_points.len() >= STAMPS_PER_FRAME {
+                    break;
+                }
+                stamp_points.push(p);
             }
-            stamp_points.push(p);
+            stroke.dwell_secs = 0.0;
+            stroke.pending_center = stamp_points.last().copied();
+        } else {
+            stroke.dwell_secs += dt;
+            if stroke.dwell_secs >= BRUSH_DWELL_INTERVAL {
+                stroke.dwell_secs = 0.0;
+                stamp_points.push(center);
+            }
         }
-        stroke.pending_center = stamp_points.last().copied();
     } else {
         stamp_points.push(center);
     }
     stroke.last_center = Some(center);
 
-    for p in stamp_points {
-        edits.write(TerraformEditRequest {
-            center: p,
-            radius: brush.radius,
-            strength: brush.effective_strength(),
-            falloff: brush.falloff,
-            shape: brush.shape,
-            op: brush.op,
-            target_height,
-            biome_id: brush.biome_id,
-        });
+    if !stamp_points.is_empty() {
+        emit_stroke_stamps(&mut edits, &stamp_points, &brush, target_height, dt);
     }
 }
 
@@ -940,6 +1014,24 @@ fn select_binding_just_released(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clamped_brush_dt_bounds_frame_delta() {
+        assert!((clamped_brush_dt(1.0 / 60.0) - BRUSH_REFERENCE_DT).abs() < 1e-6);
+        assert_eq!(clamped_brush_dt(0.5), BRUSH_MAX_DT);
+        assert_eq!(clamped_brush_dt(-1.0), BRUSH_REFERENCE_DT);
+        assert_eq!(clamped_brush_dt(f32::NAN), BRUSH_REFERENCE_DT);
+    }
+
+    #[test]
+    fn stroke_stamp_scale_normalises_multi_stamp_and_frame_rate() {
+        assert_eq!(stroke_stamp_scale(1, BRUSH_REFERENCE_DT), 1.0);
+        let four = stroke_stamp_scale(4, BRUSH_REFERENCE_DT);
+        assert!((four - 0.5).abs() < 1e-5, "4 overlapping stamps must halve each stamp");
+        let slow_30fps = stroke_stamp_scale(1, 1.0 / 30.0);
+        assert!((slow_30fps - 1.5).abs() < 1e-5, "30 FPS stamps apply 1.5x per frame");
+        assert!(stroke_stamp_scale(1, 10.0) <= 1.5);
+    }
 
     #[test]
     fn stroke_segment_has_no_gap_on_slow_drag() {

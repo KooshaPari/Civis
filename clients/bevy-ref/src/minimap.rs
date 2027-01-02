@@ -79,6 +79,7 @@ pub struct MinimapPlugin;
 impl Plugin for MinimapPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<MinimapSnapshotState>();
+        app.init_resource::<MinimapViewportState>();
         if app.world().get_resource::<State<AppState>>().is_some() {
             // Shell binaries own AppState. The minimap camera renders every
             // frame behind the title art otherwise, pinning Main Menu to ~0.5
@@ -126,8 +127,44 @@ impl Plugin for MinimapPlugin {
     }
 }
 
-/// Seconds between minimap-initiated `sim.snapshot` RPCs in server mode.
+/// Minimum interval between server-mode `sim.snapshot` RPCs. The ws client
+/// itself polls every 2s, so a 5s minimap poll is a background catch-up only.
 const MINIMAP_SNAPSHOT_INTERVAL_SECS: f32 = 5.0;
+
+/// Minimum interval between standalone minimap dot resyncs. The simulation
+/// advances at ~10 Hz; resyncing at most ~5 Hz avoids despawning and respawning
+/// every dot node on every rendered frame while idle.
+const MINIMAP_DOT_RESYNC_INTERVAL_SECS: f32 = 0.2;
+
+/// Minimum elapsed time between `MinimapViewport` Node writes when the camera
+/// rig has not moved. Avoids dirty-setting UI layout every idle frame.
+const MINIMAP_VIEWPORT_DIRTY_EPS: f32 = 0.05;
+
+/// Pure throttle predicate shared by snapshot polling and standalone dot
+/// resyncs. Returns true when `now - last >= interval`, or when no fire has
+/// happened yet.
+fn minimap_interval_due(last_fired_secs: Option<f32>, now: f32, interval_secs: f32) -> bool {
+    match last_fired_secs {
+        None => true,
+        Some(prev) => now - prev >= interval_secs,
+    }
+}
+
+/// Pure viewport-change gate. True only when the projected rect changed by
+/// more than `eps` in any edge, or when no rect was committed yet.
+fn minimap_viewport_changed(
+    last: Option<[f32; 4]>,
+    next: [f32; 4],
+    eps: f32,
+) -> bool {
+    match last {
+        None => true,
+        Some(prev) => prev
+            .iter()
+            .zip(next.iter())
+            .any(|(a, b)| (a - b).abs() > eps),
+    }
+}
 
 /// How long a freshly spawned minimap dot takes to fade from alpha 0 to 1.
 /// New buildings / agents that appear when the snapshot resyncs pulse into
@@ -161,6 +198,15 @@ pub struct MinimapSnapshotState {
     /// Seconds elapsed (game clock) when the last `sim.snapshot` was fired.
     /// `None` means we haven't fired yet.
     pub last_fired_secs: Option<f32>,
+    /// Seconds elapsed (game clock) of the last standalone dot resync.
+    pub last_dot_resync_secs: Option<f32>,
+}
+
+/// Resource tracking the last committed minimap viewport rect so idle frames
+/// do not rewrite `Node` layout values.
+#[derive(Resource, Debug, Default, Clone, Copy)]
+struct MinimapViewportState {
+    last_rect: Option<[f32; 4]>,
 }
 
 /// Periodically request a fresh `sim.snapshot` so the minimap terrain texture
@@ -179,11 +225,7 @@ fn request_minimap_snapshot(
         return;
     };
     let now = time.elapsed_secs();
-    let due = match state.last_fired_secs {
-        None => true,
-        Some(prev) => now - prev >= MINIMAP_SNAPSHOT_INTERVAL_SECS,
-    };
-    if due {
+    if minimap_interval_due(state.last_fired_secs, now, MINIMAP_SNAPSHOT_INTERVAL_SECS) {
         bridge.send_rpc("sim.snapshot", serde_json::json!({}));
         state.last_fired_secs = Some(now);
     }
@@ -358,6 +400,7 @@ fn sync_minimap_dots(
     attach: Res<AttachMode>,
     sim: Option<Res<SimState>>,
     time: Res<Time>,
+    mut state: ResMut<MinimapSnapshotState>,
     mut commands: Commands,
     roots: Query<Entity, With<MinimapRoot>>,
     existing: Query<Entity, With<MinimapDot>>,
@@ -372,15 +415,31 @@ fn sync_minimap_dots(
     >,
 ) {
     // In server mode, always re-sync from live-streamed entity transforms.
+    // In standalone mode, sim.is_changed() fires on every simulation tick even
+    // when nothing moved; throttle full dot-node rebuilds to ~5 Hz while idle.
     let is_server = *attach == AttachMode::Server;
-    if !is_server
-        && !sim
+    let now = time.elapsed_secs();
+    if is_server {
+        state.last_dot_resync_secs = Some(now);
+    } else {
+        let sim_changed = sim
             .as_ref()
             .expect("standalone minimap requires SimState")
-            .is_changed()
-        && !attach.is_changed()
-    {
-        return;
+            .is_changed();
+        let attach_changed = attach.is_changed();
+        if !sim_changed && !attach_changed {
+            return;
+        }
+        if !attach_changed
+            && !minimap_interval_due(
+                state.last_dot_resync_secs,
+                now,
+                MINIMAP_DOT_RESYNC_INTERVAL_SECS,
+            )
+        {
+            return;
+        }
+        state.last_dot_resync_secs = Some(now);
     }
 
     for entity in &existing {
@@ -394,7 +453,7 @@ fn sync_minimap_dots(
     // All dots spawned during this resync get the same `spawned_at_secs` so
     // the fade-in is per-resync-batch rather than per-individual-dot. That
     // avoids staggered fades when 50 agents pop in at once.
-    let spawned_at = time.elapsed_secs();
+    let spawned_at = now;
 
     commands.entity(root).with_children(|parent| {
         if is_server {
@@ -555,6 +614,7 @@ fn update_minimap_viewport(
     rig: Res<CameraRig>,
     windows: Query<&Window>,
     mut indicators: Query<&mut Node, With<MinimapViewport>>,
+    mut state: ResMut<MinimapViewportState>,
 ) {
     let Ok(window) = windows.single() else {
         return;
@@ -562,6 +622,10 @@ fn update_minimap_viewport(
     let Ok(mut node) = indicators.single_mut() else {
         return;
     };
+
+    if !rig.is_changed() {
+        return;
+    }
 
     let aspect = if window.height() > 0.0 {
         window.width() / window.height()
@@ -594,6 +658,11 @@ fn update_minimap_viewport(
 
     let left = (center_px.x - width_px * 0.5).clamp(0.0, MINIMAP_SIZE - width_px);
     let top = (center_px.y - height_px * 0.5).clamp(0.0, MINIMAP_SIZE - height_px);
+    let rect = [left, top, width_px, height_px];
+    if !minimap_viewport_changed(state.last_rect, rect, MINIMAP_VIEWPORT_DIRTY_EPS) {
+        return;
+    }
+    state.last_rect = Some(rect);
     node.left = Val::Px(left);
     node.top = Val::Px(top);
     node.width = Val::Px(width_px);
@@ -606,10 +675,89 @@ mod attach_mode_tests {
     use crate::live_stream::{LiveAgentTag, LiveBuildingTag};
 
     #[test]
+    fn interval_due_is_throttled_until_elapsed() {
+        assert!(minimap_interval_due(None, 0.0, MINIMAP_DOT_RESYNC_INTERVAL_SECS));
+        assert!(!minimap_interval_due(
+            Some(1.0),
+            1.0 + MINIMAP_DOT_RESYNC_INTERVAL_SECS - 0.01,
+            MINIMAP_DOT_RESYNC_INTERVAL_SECS
+        ));
+        assert!(minimap_interval_due(
+            Some(1.0),
+            1.0 + MINIMAP_DOT_RESYNC_INTERVAL_SECS,
+            MINIMAP_DOT_RESYNC_INTERVAL_SECS
+        ));
+    }
+
+    #[test]
+    fn viewport_changed_dirty_gates_with_epsilon() {
+        assert!(minimap_viewport_changed(None, [0.0; 4], MINIMAP_VIEWPORT_DIRTY_EPS));
+        assert!(!minimap_viewport_changed(
+            Some([10.0, 20.0, 30.0, 40.0]),
+            [10.01, 20.02, 29.99, 40.0],
+            MINIMAP_VIEWPORT_DIRTY_EPS
+        ));
+        assert!(minimap_viewport_changed(
+            Some([10.0, 20.0, 30.0, 40.0]),
+            [10.0, 20.0, 30.0, 42.0],
+            MINIMAP_VIEWPORT_DIRTY_EPS
+        ));
+    }
+
+    #[test]
+    fn idle_frames_do_not_rebuild_minimap_dots() {
+        let mut app = App::new();
+        app.insert_resource(AttachMode::Standalone)
+            .insert_resource(SimState::default())
+            .init_resource::<Time>()
+            .init_resource::<MinimapSnapshotState>()
+            .add_systems(Update, sync_minimap_dots);
+        app.world_mut().spawn((Node::default(), MinimapRoot));
+        app.update();
+        let mut dots = app
+            .world_mut()
+            .query_filtered::<Entity, With<MinimapDot>>();
+        let first_batch = dots.iter(app.world()).collect::<Vec<_>>();
+        assert!(!first_batch.is_empty());
+        for _ in 0..4 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs_f32(0.016));
+            app.update();
+        }
+        let current_batch = dots.iter(app.world()).collect::<Vec<_>>();
+        assert_eq!(current_batch, first_batch, "dot nodes must not be rebuilt on idle frames");
+    }
+
+    #[test]
+    fn idle_frames_do_not_rewrite_viewport_node() {
+        let mut app = App::new();
+        app.insert_resource(CameraRig::default());
+        app.world_mut().spawn(Window {
+            resolution: WindowResolution::new(1600, 900),
+            ..default()
+        });
+        app.add_systems(Update, update_minimap_viewport)
+            .init_resource::<MinimapViewportState>();
+        let node_entity = app
+            .world_mut()
+            .spawn((Node::default(), MinimapViewport))
+            .id();
+        app.update();
+        let first = app.world().get::<Node>(node_entity).unwrap().clone();
+        // Clear change ticks to simulate idle frames with no rig/window change.
+        app.world_mut().clear_trackers();
+        app.update();
+        let second = app.world().get::<Node>(node_entity).unwrap().clone();
+        assert_eq!(first, second, "idle frames must not dirty viewport layout");
+    }
+
+    #[test]
     fn server_minimap_uses_only_streamed_entities_without_local_state() {
         let mut app = App::new();
         app.insert_resource(AttachMode::Server)
             .init_resource::<Time>()
+            .init_resource::<MinimapSnapshotState>()
             .add_systems(Update, sync_minimap_dots);
         app.world_mut().spawn((Node::default(), MinimapRoot));
         let agent = app
@@ -661,6 +809,7 @@ mod attach_mode_tests {
         app.insert_resource(AttachMode::Standalone)
             .insert_resource(sim)
             .init_resource::<Time>()
+            .init_resource::<MinimapSnapshotState>()
             .add_systems(Update, sync_minimap_dots);
         app.world_mut().spawn((Node::default(), MinimapRoot));
         app.update();
@@ -690,7 +839,8 @@ mod viewport_indicator_tests {
             resolution: WindowResolution::new(w as u32, h as u32),
             ..default()
         });
-        app.add_systems(Update, update_minimap_viewport);
+        app.add_systems(Update, update_minimap_viewport)
+            .init_resource::<MinimapViewportState>();
         app.world_mut().spawn((Node::default(), MinimapViewport));
         app.update();
         let mut q = app

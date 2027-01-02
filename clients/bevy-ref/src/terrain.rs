@@ -73,9 +73,84 @@ fn active_field() -> Field {
         .unwrap_or_else(|_| default_field().clone())
 }
 
+/// Run a short read-only query against the active field without cloning its
+/// height/biome buffers. Used by per-frame height queries on hot paths.
+fn with_active_field<R>(f: impl FnOnce(&Field) -> R) -> R {
+    match active_field_store().read() {
+        Ok(guard) => f(&guard),
+        Err(_) => f(default_field()),
+    }
+}
+
 #[inline]
 fn idx_in(grid: usize, x: usize, z: usize) -> usize {
     z * grid + x
+}
+
+/// Inclusive grid rect derived from a world-space brush/disk footprint.
+/// Returns `None` when the footprint lies completely outside the field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirtyRect {
+    min_x: usize,
+    max_x: usize,
+    min_z: usize,
+    max_z: usize,
+}
+
+fn dirty_rect_for_world_disk(
+    grid: usize,
+    world_size: f32,
+    center_x: f32,
+    center_z: f32,
+    radius: f32,
+) -> Option<DirtyRect> {
+    if grid < 2 || !world_size.is_finite() || world_size <= 0.0 {
+        return None;
+    }
+    let half = world_size * 0.5;
+    let cell = world_size / (grid - 1) as f32;
+    let radius = radius.max(0.0);
+    // Normalise to the active field's own origin [-half, +half].
+    let local_cx = center_x + half;
+    let local_cz = center_z + half;
+    // Completely outside the field plus brush margin? Nothing to dirty.
+    let outside = local_cx + radius < 0.0
+        || local_cx - radius > world_size
+        || local_cz + radius < 0.0
+        || local_cz - radius > world_size;
+    if outside || !local_cx.is_finite() || !local_cz.is_finite() || !radius.is_finite() {
+        return None;
+    }
+    let radius = radius.min(world_size);
+    let min_x = ((local_cx - radius) / cell).floor() as isize - 1;
+    let max_x = ((local_cx + radius) / cell).ceil() as isize + 1;
+    let min_z = ((local_cz - radius) / cell).floor() as isize - 1;
+    let max_z = ((local_cz + radius) / cell).ceil() as isize + 1;
+    let max_cell = (grid - 1) as isize;
+    let min_x = min_x.clamp(0, max_cell) as usize;
+    let max_x = max_x.clamp(0, max_cell) as usize;
+    let min_z = min_z.clamp(0, max_cell) as usize;
+    let max_z = max_z.clamp(0, max_cell) as usize;
+    if min_x > max_x || min_z > max_z {
+        return None;
+    }
+    Some(DirtyRect {
+        min_x,
+        max_x,
+        min_z,
+        max_z,
+    })
+}
+
+/// Dirty rect expanded by one cell along XZ so finite-difference normals of
+/// adjacent untouched vertices also reflect the height change.
+fn normal_dirty_rect(rect: DirtyRect, grid: usize) -> DirtyRect {
+    DirtyRect {
+        min_x: rect.min_x.saturating_sub(1),
+        max_x: (rect.max_x + 1).min(grid - 1),
+        min_z: rect.min_z.saturating_sub(1),
+        max_z: (rect.max_z + 1).min(grid - 1),
+    }
 }
 
 /// Install a world field generated from a NewWorld draft as the active sandbox terrain.
@@ -424,65 +499,81 @@ pub fn mutate_active_field_dirty_rect<F>(
 ) where
     F: FnMut(&mut TerrainFieldData),
 {
+    // One short read lease to snapshot the grid geometry and clone the two
+    // buffers, then release it before running the mutation callback.
     let mut data = snapshot_active_field();
-    let before = data.clone();
-    f(&mut data);
-
     let grid = data.grid;
     if grid < 2 || data.heights.len() != grid * grid || data.biomes.len() != grid * grid {
+        f(&mut data);
         install_terrain_field_data(data);
         return;
     }
 
+    let rect = dirty_rect_for_world_disk(
+        grid,
+        data.world_size,
+        center_x,
+        center_z,
+        radius,
+    );
+    // Before buffer holds only the dirty rect, not a second full field clone.
+    let before_rect = rect.map(|r| capture_rect(&data, r));
+    f(&mut data);
+
+    // Single short write lease at the end: mutate only the changed cells in
+    // place while holding the lock as briefly as possible.
+    let changed = match active_field_store().write() {
+        Ok(mut active) => (|| {
+            if active.grid != grid
+                || active.world_size.to_bits() != data.world_size.to_bits()
+                || active.height.len() != data.heights.len()
+                || active.biome.len() != data.biomes.len()
+            {
+                return None;
+            }
+            let before = before_rect.as_ref()?;
+            let changed = changed_rect_from_capture(&data, before)?;
+            for z in changed.min_z..=changed.max_z {
+                let row = z * grid;
+                for x in changed.min_x..=changed.max_x {
+                    let i = row + x;
+                    let h = data.heights[i];
+                    let b = data.biomes[i];
+                    if active.height[i] != h {
+                        active.height[i] = h;
+                    }
+                    if active.biome[i] != b {
+                        active.biome[i] = b;
+                    }
+                }
+            }
+            Some(changed)
+        })(),
+        Err(_) => None,
+    };
+
+    let Some(changed) = changed else {
+        return;
+    };
+
     let cell = data.world_size / (grid - 1) as f32;
     let half = data.world_size * 0.5;
-    let min_x = ((center_x - radius + half) / cell).floor() as isize - 1;
-    let max_x = ((center_x + radius + half) / cell).ceil() as isize + 1;
-    let min_z = ((center_z - radius + half) / cell).floor() as isize - 1;
-    let max_z = ((center_z + radius + half) / cell).ceil() as isize + 1;
-    let min_x = min_x.clamp(0, (grid - 1) as isize) as usize;
-    let max_x = max_x.clamp(0, (grid - 1) as isize) as usize;
-    let min_z = min_z.clamp(0, (grid - 1) as isize) as usize;
-    let max_z = max_z.clamp(0, (grid - 1) as isize) as usize;
-
-    // Normals need a 1-cell border because they depend on neighbors.
-    let n_min_x = min_x.saturating_sub(1);
-    let n_max_x = (max_x + 1).min(grid - 1);
-    let n_min_z = min_z.saturating_sub(1);
-    let n_max_z = (max_z + 1).min(grid - 1);
-
-    let mut changed_any = false;
-    'outer: for z in min_z..=max_z {
-        for x in min_x..=max_x {
-            let i = data.idx(x, z);
-            if before.heights[i] != data.heights[i] || before.biomes[i] != data.biomes[i] {
-                changed_any = true;
-                break 'outer;
-            }
-        }
-    }
-
-    // Install field regardless (physics/height queries must see it).
     let height_scale = data.height_scale;
-    install_terrain_field_data(data.clone());
-    if !changed_any {
-        return;
-    }
+    let n_rect = normal_dirty_rect(changed, grid);
 
-    // Positions (in-place).
+    // Positions (in-place, normal border so adjacent shading is consistent).
     if let Some(bevy::mesh::VertexAttributeValues::Float32x3(positions)) =
         mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
     {
-        for z in n_min_z..=n_max_z {
-            for x in n_min_x..=n_max_x {
-                let i = z * grid + x;
+        for z in n_rect.min_z..=n_rect.max_z {
+            let row = z * grid;
+            let wz = z as f32 * cell - half;
+            for x in n_rect.min_x..=n_rect.max_x {
+                let i = row + x;
                 if i >= positions.len() {
                     continue;
                 }
-                let h = data.heights[i];
-                let wx = x as f32 * cell - half;
-                let wz = z as f32 * cell - half;
-                positions[i] = [wx, h, wz];
+                positions[i] = [x as f32 * cell - half, data.heights[i], wz];
             }
         }
     } else {
@@ -493,9 +584,10 @@ pub fn mutate_active_field_dirty_rect<F>(
     if let Some(bevy::mesh::VertexAttributeValues::Float32x3(normals)) =
         mesh.attribute_mut(Mesh::ATTRIBUTE_NORMAL)
     {
-        for z in n_min_z..=n_max_z {
-            for x in n_min_x..=n_max_x {
-                let i = z * grid + x;
+        for z in n_rect.min_z..=n_rect.max_z {
+            let row = z * grid;
+            for x in n_rect.min_x..=n_rect.max_x {
+                let i = row + x;
                 if i < normals.len() {
                     normals[i] = fd_normal_for_data(&data, x, z, cell);
                 }
@@ -503,24 +595,90 @@ pub fn mutate_active_field_dirty_rect<F>(
         }
     }
 
-    // Colors (in-place, dirty cells only).
+    // Colors (in-place, changed cells only).
     if let Some(bevy::mesh::VertexAttributeValues::Float32x4(colors)) =
         mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR)
     {
-        for z in n_min_z..=n_max_z {
-            for x in n_min_x..=n_max_x {
-                let in_dirty = x >= min_x && x <= max_x && z >= min_z && z <= max_z;
-                if !in_dirty {
-                    continue;
-                }
-                let i = z * grid + x;
+        for z in changed.min_z..=changed.max_z {
+            let row = z * grid;
+            for x in changed.min_x..=changed.max_x {
+                let i = row + x;
                 if i < colors.len() {
-                    let h = data.heights[i];
-                    colors[i] = biome_color_for_field(data.biomes[i], h, height_scale);
+                    colors[i] = biome_color_for_field_with_slope(
+                        data.biomes[i],
+                        data.heights[i],
+                        height_scale,
+                        (1.0 - fd_normal_for_data(&data, x, z, cell)[1].clamp(0.0, 1.0)).max(0.0),
+                        data.water_level,
+                    );
                 }
             }
         }
     }
+}
+
+/// Copy the height/biome values inside `rect` out of `data` for a cheap
+/// before/after diff without cloning the whole field.
+fn capture_rect(data: &TerrainFieldData, rect: DirtyRect) -> (DirtyRect, Vec<f32>, Vec<u8>) {
+    let grid = data.grid;
+    let width = rect.max_x - rect.min_x + 1;
+    let mut heights = Vec::with_capacity(width * (rect.max_z - rect.min_z + 1));
+    let mut biomes = Vec::with_capacity(width * (rect.max_z - rect.min_z + 1));
+    for z in rect.min_z..=rect.max_z {
+        let row = z * grid;
+        for x in rect.min_x..=rect.max_x {
+            let i = row + x;
+            heights.push(data.heights[i]);
+            biomes.push(data.biomes[i]);
+        }
+    }
+    (rect, heights, biomes)
+}
+
+/// Diff a captured pre-mutation rect against the post-mutation field.
+fn changed_rect_from_capture(
+    after: &TerrainFieldData,
+    capture: &(DirtyRect, Vec<f32>, Vec<u8>),
+) -> Option<DirtyRect> {
+    let (rect, before_h, before_b) = capture;
+    if after.grid < 2 || rect.max_x >= after.grid || rect.max_z >= after.grid {
+        return None;
+    }
+    let grid = after.grid;
+    let width = rect.max_x - rect.min_x + 1;
+    let mut min_x = grid;
+    let mut max_x = 0;
+    let mut min_z = grid;
+    let mut max_z = 0;
+    for z in rect.min_z..=rect.max_z {
+        let row = z * grid;
+        let off = (z - rect.min_z) * width;
+        for x in rect.min_x..=rect.max_x {
+            let k = off + (x - rect.min_x);
+            if k >= before_h.len() || k >= before_b.len() {
+                return None;
+            }
+            let i = row + x;
+            if i >= after.heights.len() || i >= after.biomes.len() {
+                return None;
+            }
+            if before_h[k] != after.heights[i] || before_b[k] != after.biomes[i] {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_z = min_z.min(z);
+                max_z = max_z.max(z);
+            }
+        }
+    }
+    if min_x > max_x || min_z > max_z {
+        return None;
+    }
+    Some(DirtyRect {
+        min_x,
+        max_x,
+        min_z,
+        max_z,
+    })
 }
 
 fn fd_normal_for_data(data: &TerrainFieldData, x: usize, z: usize, cell: f32) -> [f32; 3] {
@@ -988,15 +1146,15 @@ pub fn bedrock_underside_material(
 /// Sample procedural terrain surface height at mesh-space XZ (0..[`WORLD_SIZE`]).
 #[must_use]
 pub fn terrain_surface_y(x: f32, z: f32) -> f32 {
-    let f = active_field();
-    terrain_height_in_field(&f, x.clamp(0.0, f.world_size), z.clamp(0.0, f.world_size))
+    with_active_field(|f| {
+        terrain_height_in_field(f, x.clamp(0.0, f.world_size), z.clamp(0.0, f.world_size))
+    })
 }
 
 /// Final (post-erosion) terrain height at mesh-space XZ, bilinearly sampled
 /// from the cached field so decorations/civilians seat exactly on the surface.
 pub fn terrain_height(x: f32, z: f32) -> f32 {
-    let f = active_field();
-    terrain_height_in_field(&f, x, z)
+    with_active_field(|f| terrain_height_in_field(f, x, z))
 }
 
 fn terrain_height_in_field(f: &Field, x: f32, z: f32) -> f32 {
@@ -1486,6 +1644,134 @@ pub fn smooth(t: f32) -> f32 {
 
 pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
+}
+
+#[cfg(test)]
+mod perf_helper_tests {
+    use super::*;
+    use bevy::mesh::VertexAttributeValues;
+
+    fn small_field(grid: usize, world_size: f32) -> TerrainFieldData {
+        TerrainFieldData {
+            grid,
+            world_size,
+            height_scale: 100.0,
+            water_level: 30.0,
+            heights: vec![10.0; grid * grid],
+            biomes: vec![5; grid * grid],
+        }
+    }
+
+    fn mesh_from_field(field: &TerrainFieldData) -> Mesh {
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        let positions: Vec<[f32; 3]> = (0..field.grid)
+            .flat_map(|z| {
+                (0..field.grid).map(move |x| {
+                    let half = field.world_size * 0.5;
+                    let cell = field.world_size / (field.grid - 1) as f32;
+                    [
+                        x as f32 * cell - half,
+                        field.heights[z * field.grid + x],
+                        z as f32 * cell - half,
+                    ]
+                })
+            })
+            .collect();
+        let normals = vec![[0.0, 1.0, 0.0]; positions.len()];
+        let colors = vec![[1.0, 1.0, 1.0, 1.0]; positions.len()];
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+        mesh
+    }
+
+    #[test]
+    fn dirty_rect_for_world_disk_clamps_to_grid_and_rejects_outside() {
+        let rect = dirty_rect_for_world_disk(16, 64.0, 0.0, 0.0, 4.0).unwrap();
+        assert!(rect.min_x <= 8);
+        assert!(rect.max_x >= 7);
+        assert!(rect.min_z <= 8);
+        assert!(rect.max_z >= 7);
+        assert!(rect.max_x < 16);
+        assert!(rect.max_z < 16);
+        assert!(dirty_rect_for_world_disk(16, 64.0, 500.0, 0.0, 4.0).is_none());
+    }
+
+    #[test]
+    fn normal_dirty_rect_expands_by_one_cell() {
+        let rect = DirtyRect {
+            min_x: 3,
+            max_x: 5,
+            min_z: 4,
+            max_z: 6,
+        };
+        assert_eq!(
+            normal_dirty_rect(rect, 16),
+            DirtyRect {
+                min_x: 2,
+                max_x: 6,
+                min_z: 3,
+                max_z: 7,
+            }
+        );
+    }
+
+    #[test]
+    fn capture_and_changed_rect_narrow_to_edited_cells() {
+        let mut after = small_field(16, 64.0);
+        let rect = DirtyRect {
+            min_x: 2,
+            max_x: 8,
+            min_z: 3,
+            max_z: 9,
+        };
+        let capture = capture_rect(&after, rect);
+        after.set_height(5, 6, 42.0);
+        assert_eq!(
+            changed_rect_from_capture(&after, &capture),
+            Some(DirtyRect {
+                min_x: 5,
+                max_x: 5,
+                min_z: 6,
+                max_z: 6,
+            })
+        );
+        assert_eq!(
+            changed_rect_from_capture(&small_field(16, 64.0), &capture),
+            None
+        );
+    }
+
+    #[test]
+    fn dirty_rect_update_leaves_outside_vertices_untouched() {
+        reset_active_field();
+        let field = small_field(16, 64.0);
+        install_terrain_field_data(field.clone());
+        let mut mesh = mesh_from_field(&field);
+        let outside = 15 * 16 + 15;
+        mutate_active_field_dirty_rect(0.0, 0.0, 4.0, &mut mesh, |data| {
+            data.add_height(8, 8, 12.0);
+        });
+        let positions = match mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap() {
+            VertexAttributeValues::Float32x3(v) => v,
+            _ => panic!("expected float32x3"),
+        };
+        assert!((positions[8 * 16 + 8][1] - 22.0).abs() < 1e-5);
+        assert!((positions[outside][1] - 10.0).abs() < 1e-5);
+        let h = small_field(16, 64.0).height_at(0, 0);
+        assert!((terrain_height(0.0, 0.0) - h).abs() < 1e-5);
+        reset_active_field();
+    }
+
+    #[test]
+    fn with_active_field_queries_without_cloning() {
+        reset_active_field();
+        let h = with_active_field(|f| f.sample_height(64.0, 128.0));
+        assert!((h - terrain_height(64.0, 128.0)).abs() < 1e-5);
+    }
 }
 
 #[cfg(test)]

@@ -496,6 +496,10 @@ impl Plugin for SpawnToolsPlugin {
                 resolve_selection_and_destruction,
                 apply_cursor_marker_visuals,
                 apply_ghost_preview_visuals,
+                #[cfg(feature = "egui")]
+                record_terraform_stroke_feedback,
+                #[cfg(feature = "egui")]
+                sync_hydrology_emitter_feedback,
             )
                 .chain(),
         );
@@ -1090,7 +1094,8 @@ fn handle_spawn_tool_clicks(
                     }),
                 );
             } else if bridge.is_none() && live.is_none() {
-                let (Some(meshes), Some(materials)) = (meshes.as_deref_mut(), materials.as_deref_mut())
+                let (Some(meshes), Some(materials)) =
+                    (meshes.as_deref_mut(), materials.as_deref_mut())
                 else {
                     return;
                 };
@@ -1178,8 +1183,8 @@ fn update_road_draft(
     mode: Option<Res<crate::AttachMode>>,
     mut draft: ResMut<RoadDraft>,
     mut commands: Commands,
-    mut meshes: Option<ResMut<Assets<Mesh>>>,
-    mut materials: Option<ResMut<Assets<StandardMaterial>>>,
+    meshes: Option<ResMut<Assets<Mesh>>>,
+    materials: Option<ResMut<Assets<StandardMaterial>>>,
 ) {
     let is_road_tool = matches!(
         active.tool,
@@ -1192,8 +1197,7 @@ fn update_road_draft(
     }
 
     let pressed = select_action_binding(settings.as_deref()).is_pressed(&keys, &buttons);
-    let just_pressed =
-        select_action_binding(settings.as_deref()).is_just_pressed(&keys, &buttons);
+    let just_pressed = select_action_binding(settings.as_deref()).is_just_pressed(&keys, &buttons);
 
     // Server-attached mode: preserve click-to-place short segment behavior.
     if server_tools_active(mode.as_deref(), bridge.is_some() || live.is_some()) {
@@ -1289,7 +1293,6 @@ fn update_road_draft(
     }
 }
 
-
 fn resolve_selection_and_destruction(
     mut commands: Commands,
     mut selected: ResMut<SelectedEntity>,
@@ -1316,6 +1319,7 @@ fn cursor_radius_for_tool(
     active: SpawnTool,
     brush: Option<&crate::terraform_brush::BrushSettings>,
     mat: Option<&crate::material_brush_ui::SelectedMaterial>,
+    _sub: Option<&crate::tool_categories::ActiveSubTool>,
 ) -> f32 {
     match active {
         SpawnTool::Terraform => brush.map(|b| b.radius).unwrap_or(18.0),
@@ -1335,6 +1339,37 @@ fn cursor_radius_for_tool(
     }
 }
 
+/// Hydrology emitter / disaster cursor radius, overriding the base tool radius
+/// when a ploppable source or sink is armed.
+#[cfg(feature = "egui")]
+fn cursor_radius_for_subtool(
+    sub: Option<&crate::tool_categories::ActiveSubTool>,
+    base: f32,
+) -> f32 {
+    use crate::tool_categories::SubTool;
+    match sub.map(|s| s.current) {
+        Some(SubTool::WaterSource | SubTool::WaterSink) => {
+            crate::hydrology_overlay::emitter_water_radius()
+        }
+        _ => disaster_radius_for_subtool(sub).unwrap_or(base),
+    }
+}
+
+/// Convert the HUD tool-ring colour into a Bevy 3D gizmo colour.
+#[cfg(feature = "egui")]
+fn subtool_ring_color(sub: Option<&crate::tool_categories::ActiveSubTool>) -> Color {
+    let c = sub
+        .map(|s| crate::game_ui::tool_ring_color(s.current))
+        .unwrap_or(crate::game_ui::tool_ring_color(
+            crate::tool_categories::SubTool::Select,
+        ));
+    Color::srgb(
+        f32::from(c.r()) / 255.0,
+        f32::from(c.g()) / 255.0,
+        f32::from(c.b()) / 255.0,
+    )
+}
+
 #[cfg(not(feature = "egui"))]
 fn cursor_radius_for_tool(_active: SpawnTool) -> f32 {
     4.5
@@ -1345,6 +1380,7 @@ fn apply_cursor_marker_visuals(
     active: Res<ActiveTool>,
     #[cfg(feature = "egui")] brush: Option<Res<crate::terraform_brush::BrushSettings>>,
     #[cfg(feature = "egui")] mat: Option<Res<crate::material_brush_ui::SelectedMaterial>>,
+    #[cfg(feature = "egui")] sub: Option<Res<crate::tool_categories::ActiveSubTool>>,
     mut query: Query<(&mut Transform, &mut Visibility), With<SpawnCursorMarker>>,
 ) {
     let Ok((mut transform, mut visibility)) = query.single_mut() else {
@@ -1352,7 +1388,12 @@ fn apply_cursor_marker_visuals(
     };
     if let Some(position) = marker.position {
         #[cfg(feature = "egui")]
-        let radius = cursor_radius_for_tool(active.tool, brush.as_deref(), mat.as_deref());
+        let radius = cursor_radius_for_tool(
+            active.tool,
+            brush.as_deref(),
+            mat.as_deref(),
+            sub.as_deref(),
+        );
         #[cfg(not(feature = "egui"))]
         let radius = cursor_radius_for_tool(active.tool);
         let scale = (radius / 1.6).clamp(0.75, 80.0);
@@ -1365,6 +1406,85 @@ fn apply_cursor_marker_visuals(
         };
     } else {
         *visibility = Visibility::Hidden;
+    }
+}
+
+/// Observe real ploppable hydrology beacons and mirror their count, radius
+/// and flow rate into [`crate::game_ui::ToolFeedback`] for the HUD readout.
+#[cfg(feature = "egui")]
+fn sync_hydrology_emitter_feedback(
+    emitters: Query<(Entity, &crate::hydrology_overlay::HydrologyEmitter)>,
+    sub: Option<Res<crate::tool_categories::ActiveSubTool>>,
+    mut seen: Local<std::collections::HashSet<Entity>>,
+    mut feedback: ResMut<crate::game_ui::ToolFeedback>,
+) {
+    use crate::tool_categories::SubTool;
+
+    let total = emitters.iter().count() as u32;
+    let current = sub.map(|s| s.current).unwrap_or(SubTool::WaterSource);
+    let radius_m = crate::hydrology_overlay::emitter_water_radius();
+
+    if total < feedback.emitter_count || seen.len() > emitters.iter().count() {
+        // A new session or cleared world: drop stale emitter telemetry.
+        feedback.reset_emitters();
+        seen.clear();
+    }
+
+    let mut newest: Option<(u32, f32)> = None;
+    for (entity, emitter) in &emitters {
+        if !seen.insert(entity) {
+            continue;
+        }
+        let kind = match emitter.kind {
+            civ_voxel::hydrology::EmitterKind::Source => SubTool::WaterSource,
+            civ_voxel::hydrology::EmitterKind::Sink => SubTool::WaterSink,
+        };
+        feedback.record_emitter(kind, radius_m, emitter.flow_rate);
+        newest = Some((emitter.flow_rate, radius_m));
+    }
+    // The active water tool decides which status line is shown, while the count
+    // always reflects the true number of live beacons in the world.
+    feedback.emitter_count = total;
+    if matches!(current, SubTool::WaterSource | SubTool::WaterSink) {
+        if let Some((flow_rate, radius)) = newest {
+            feedback.record_emitter(current, radius, flow_rate);
+            feedback.emitter_count = total;
+        }
+    }
+    seen.retain(|entity| emitters.contains(*entity));
+}
+
+/// Feed live Terraform stroke counts, signed height delta and brush radius
+/// into [`crate::game_ui::ToolFeedback`] so the HUD reflects each brush edit.
+#[cfg(feature = "egui")]
+fn record_terraform_stroke_feedback(
+    mut edits: MessageReader<crate::terraform_brush::TerraformEditRequest>,
+    active: Res<ActiveTool>,
+    sub: Option<Res<crate::tool_categories::ActiveSubTool>>,
+    mut feedback: ResMut<crate::game_ui::ToolFeedback>,
+) {
+    use crate::tool_categories::SubTool;
+    if active.tool != SpawnTool::Terraform {
+        return;
+    }
+    let Some(current) = sub.map(|s| s.current) else {
+        return;
+    };
+    if !matches!(
+        current,
+        SubTool::Raise | SubTool::Lower | SubTool::Flatten | SubTool::Smooth | SubTool::PaintBiome
+    ) {
+        return;
+    }
+    for edit in edits.read() {
+        let signed = match edit.op {
+            crate::terraform_brush::BrushOp::Lower | crate::terraform_brush::BrushOp::DigOcean => {
+                -edit.strength.abs()
+            }
+            crate::terraform_brush::BrushOp::DropBiome => 0.0,
+            _ => edit.strength,
+        };
+        feedback.record_terraform(current, signed, edit.radius);
     }
 }
 
@@ -1395,22 +1515,45 @@ fn draw_tool_cursor_gizmo(
     if !marker.visible {
         return;
     }
-    let radius = disaster_radius_for_subtool(sub.as_deref()).unwrap_or(match active.tool {
-        SpawnTool::Terraform => brush.as_deref().map(|b| b.radius).unwrap_or(18.0),
-        SpawnTool::PaintMaterial => mat.as_deref().map(|m| m.clamped_size() * 2.0).unwrap_or(6.0),
-        _ => cursor_radius_for_tool(active.tool, brush.as_deref(), mat.as_deref()),
-    });
+    let radius = cursor_radius_for_subtool(
+        sub.as_deref(),
+        match active.tool {
+            SpawnTool::Terraform => brush.as_deref().map(|b| b.radius).unwrap_or(18.0),
+            SpawnTool::PaintMaterial => mat
+                .as_deref()
+                .map(|m| m.clamped_size() * 2.0)
+                .unwrap_or(6.0),
+            _ => cursor_radius_for_tool(
+                active.tool,
+                brush.as_deref(),
+                mat.as_deref(),
+                sub.as_deref(),
+            ),
+        },
+    );
     let y = pos + Vec3::Y * 0.45;
-    let color = Color::srgb(1.0, 0.95, 0.25);
-    let inner_color = Color::srgb(0.2, 1.0, 0.95);
+    let color = subtool_ring_color(sub.as_deref());
+    let inner_color = color.mix(&Color::WHITE, 0.35);
     let rot = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
     let isometry = bevy::math::Isometry3d::new(y, rot);
     gizmos.circle(isometry, radius.max(0.75), color);
     gizmos.circle(isometry, (radius * 0.55).max(0.45), inner_color);
     let arm = (radius * 0.35).clamp(0.8, 10.0);
-    gizmos.line(y + Vec3::new(-arm, 0.0, 0.0), y + Vec3::new(arm, 0.0, 0.0), color);
-    gizmos.line(y + Vec3::new(0.0, 0.0, -arm), y + Vec3::new(0.0, 0.0, arm), color);
-    gizmos.line(y, y + Vec3::Y * (radius * 0.25).clamp(0.8, 8.0), inner_color);
+    gizmos.line(
+        y + Vec3::new(-arm, 0.0, 0.0),
+        y + Vec3::new(arm, 0.0, 0.0),
+        color,
+    );
+    gizmos.line(
+        y + Vec3::new(0.0, 0.0, -arm),
+        y + Vec3::new(0.0, 0.0, arm),
+        color,
+    );
+    gizmos.line(
+        y,
+        y + Vec3::Y * (radius * 0.25).clamp(0.8, 8.0),
+        inner_color,
+    );
 }
 
 /// Derive the ghost-preview state from the current tool + cursor marker.
@@ -1529,9 +1672,8 @@ fn raycast_to_terrain(origin: Vec3, direction: Vec3) -> Option<Vec3> {
         // bounds while above terrain, keep the first such intersection unless a
         // real terrain hit occurs first.
         if water_hit.is_none() {
-            let crossed_water =
-                (prev_point.y >= water_y && point.y <= water_y)
-                    || (prev_point.y <= water_y && point.y >= water_y);
+            let crossed_water = (prev_point.y >= water_y && point.y <= water_y)
+                || (prev_point.y <= water_y && point.y >= water_y);
             if crossed_water {
                 let denom = point.y - prev_point.y;
                 let frac = if denom.abs() < f32::EPSILON {

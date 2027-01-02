@@ -46,16 +46,31 @@ impl Default for SaveLoadPanel {
     }
 }
 
+/// One-frame flag so `toggle_pause` does not also resume the simulation on the
+/// same Escape that closes the Save/Load browser.
+#[derive(Resource, Default)]
+pub(crate) struct SaveLoadEscapeBlock(pub bool);
+
 /// Registers the save/load slot browser.
 pub struct SaveLoadUiPlugin;
 
 impl Plugin for SaveLoadUiPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<SaveLoadPanel>().add_systems(
-            EguiPrimaryContextPass,
-            (refresh_slots_when_needed, render_save_slot_browser).chain(),
-        );
+        app.init_resource::<SaveLoadPanel>()
+            .init_resource::<SaveLoadEscapeBlock>()
+            .add_systems(
+                Update,
+                clear_save_load_escape_block.before(crate::menus::toggle_pause),
+            )
+            .add_systems(
+                EguiPrimaryContextPass,
+                (refresh_slots_when_needed, render_save_slot_browser).chain(),
+            );
     }
+}
+
+fn clear_save_load_escape_block(mut block: ResMut<SaveLoadEscapeBlock>) {
+    block.0 = false;
 }
 
 /// Default saves folder relative to the process run directory.
@@ -155,6 +170,7 @@ fn render_save_slot_browser(
     boot: Option<ResMut<WorldGenBoot>>,
     game_mode: Option<ResMut<GameUiMode>>,
     next_state: Option<ResMut<NextState<AppState>>>,
+    mut escape_block: ResMut<SaveLoadEscapeBlock>,
 ) {
     if !panel.visible {
         return;
@@ -168,6 +184,11 @@ fn render_save_slot_browser(
     let has_local_sim = sim.is_some();
 
     crate::ui_theme::ensure_theme_applied(ctx);
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        panel.visible = false;
+        escape_block.0 = true;
+        return;
+    }
     let screen = ctx.content_rect();
     egui::Area::new(egui::Id::new("save_load_docked_backdrop"))
         .fixed_pos(screen.min)
@@ -178,8 +199,12 @@ fn render_save_slot_browser(
             crate::ui_theme::scrim(ui.painter(), rect, 185);
         });
 
-    let shell_w = (screen.width() * 0.62).clamp(520.0, 780.0);
-    let shell_h = (screen.height() * 0.72).clamp(420.0, 620.0);
+    let shell_w = (screen.width() * 0.62)
+        .clamp(320.0, 780.0)
+        .min(screen.width());
+    let shell_h = (screen.height() * 0.72)
+        .clamp(240.0, 620.0)
+        .min(screen.height());
 
     egui::Area::new(egui::Id::new("save_load_docked_shell"))
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -196,21 +221,19 @@ fn render_save_slot_browser(
                             "SAVE / LOAD",
                             Some("Local save slots in saves/"),
                         );
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if crate::ui_theme::pill_button(
-                                    ui,
-                                    "Back",
-                                    crate::ui_theme::PillVariant::Secondary,
-                                    egui::vec2(84.0, 32.0),
-                                )
-                                .clicked()
-                                {
-                                    open = false;
-                                }
-                            },
-                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if crate::ui_theme::pill_button(
+                                ui,
+                                "Back",
+                                crate::ui_theme::PillVariant::Secondary,
+                                egui::vec2(84.0, 32.0),
+                            )
+                            .on_hover_text("Close save/load panel (Esc)")
+                            .clicked()
+                            {
+                                open = false;
+                            }
+                        });
                     });
                     ui.add_space(6.0);
                     crate::ui_theme::hairline(ui);
